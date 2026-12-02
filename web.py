@@ -493,6 +493,7 @@ CREATE TABLE IF NOT EXISTS dev_history(
 
 DEFAULT_SETTINGS = {
     "SITE_NAME": "MATARI STORE", "SUPPORT_USER": "@MO_5_H",
+    "SITE_URL": "", "GOOGLE_CLIENT_ID": "", "GOOGLE_CLIENT_SECRET": "", "TG_LOGIN_BOT_TOKEN": "", "TG_LOGIN_BOT_USERNAME": "",
     "PROFILE_ID": "", "PROFILE_NAME": "MATARI STORE", "PROFILE_BIO": "مرحباً بك في متجري، يمكنك التحويل على الآيدي أدناه.",
     "MIN_DEPOSIT_USD": "0.10", "REFERRAL_REWARD": "0.001", "CURRENCY": "USD",
     "EMAIL_ADDRESS": "", "EMAIL_PASSWORD": "",
@@ -813,7 +814,7 @@ def set_setting(k, v):
 def get_fee():
     """ترجع رسوم التحويل الحالية من الداتابيز (بتقراها كل مرة)"""
     try:
-        return float(get_setting("TRANSFER_FEE", "0.05"))
+        return max(0.0, float(get_setting("TRANSFER_FEE", "0.05")))
     except (ValueError, TypeError):
         return 0.05
 
@@ -2371,7 +2372,7 @@ def _nav(u):
     
     # زر الإدارة - يظهر فقط للأدمن
     admin_btn = ""
-    if is_admin(u):
+    if False:  # أُخفي الزر الأخضر: الدخول للوحة الإدارة صار بالنقر على اسم الموقع
         admin_btn = (
             '<a href="/admin" id="adminBtn" title="لوحة الإدارة" '
             'style="background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.5);'
@@ -2387,9 +2388,9 @@ def _nav(u):
     
     return (
         '<header class="nav" style="justify-content:space-between">'
-        '<a class="brand" href="/" onclick="toggleAdminBtn(event)" style="display:flex;align-items:center;gap:10px;cursor:pointer">'
+        '<a class="brand" href="' + ("/admin" if is_admin(u) else "/") + '" style="display:flex;align-items:center;gap:10px;cursor:pointer">'
         + logo +
-        '<span class="brand-text">MATARI STORE</span>'
+        '<span class="brand-text">' + esc(get_setting("SITE_NAME", "MATARI STORE")) + '</span>'
         '<div id="fpsMeter" style="display: inline-flex; align-items: center; gap: 3px; font-family: monospace; font-size: 9px; font-weight: 900; padding: 2px 6px; border-radius: 6px; background: rgba(16,185,129,0.1); color: #10b981; border: 1px solid rgba(16,185,129,0.3); margin-right: 6px; user-select: none;"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg> <span id="fpsValue">60</span></div>'
         '</a>'
         '<div style="display:flex;align-items:center;gap:8px;flex-wrap:nowrap;flex-shrink:0">'
@@ -3372,6 +3373,7 @@ def support():
             db().execute("INSERT INTO ticket_messages(ticket_id, sender, text) VALUES(?,?,?)",
                          (tid, "user", text))
             db().commit()
+            _faq_auto_reply(tid, text)
         return redirect(url_for("support"))
     
     # نعلّم رسائل الإدارة كمقروءة (لأن المستخدم فتح الشات)
@@ -3385,10 +3387,10 @@ def support():
     for m in msgs:
         is_user = m["sender"] == "user"
         align = "flex-end" if is_user else "flex-start"
-        bg = "linear-gradient(135deg, #6366f1, #8b5cf6)" if is_user else "var(--card2)"
+        bg = "linear-gradient(135deg, #6366f1, #8b5cf6)" if is_user else ("linear-gradient(135deg, rgba(6,182,212,.20), rgba(99,102,241,.16))" if _bot_split(m["text"])[0] else "var(--card2)")
         txt_color = "#fff" if is_user else "var(--text)"
         radius = "18px 18px 4px 18px" if is_user else "18px 18px 18px 4px"
-        label = "أنت" if is_user else "الدعم"
+        label = "أنت" if is_user else ("المساعد الآلي" if _bot_split(m["text"])[0] else "الدعم")
         ta = "left" if is_user else "right"
         
         # علامة الصح
@@ -3411,7 +3413,7 @@ def support():
             '<div style="font-size:10px; color:var(--muted); text-align:' + ta + ';">' + label + ' · ' + m["created_at"][11:16] + '</div>'
             '</div>'
             '<div style="background:' + bg + '; color:' + txt_color + '; padding:12px 16px; border-radius:' + radius + '; font-size:14px; line-height:1.5; box-shadow:0 2px 8px rgba(0,0,0,0.2); word-wrap:break-word; display:flex; align-items:center; justify-content:space-between; gap:8px;">'
-            '<span>' + esc(m["text"]) + '</span>' + read_mark +
+            '<span>' + _bot_text_html(m["text"]) + '</span>' + read_mark +
             '</div>'
             '</div></div>'
         )
@@ -3435,6 +3437,29 @@ def support():
     body += '</div>'
     body += '<script>var cb = document.querySelector(\'[style*="max-height:500px"]\'); if (cb) cb.scrollTop = cb.scrollHeight;</script>'
     
+    try:
+        _faq_ensure()
+        _topics = db().execute("SELECT id, title FROM support_faq WHERE is_active=1 AND IFNULL(title,'')<>'' ORDER BY id").fetchall()
+    except Exception:
+        _topics = []
+    _faq_css = ('<style>'
+        '.faq-strip{position:sticky;bottom:0;display:flex;flex-wrap:nowrap;gap:8px;overflow-x:auto;padding:10px 12px;'
+        'background:var(--bg2);border-top:1px solid var(--border);-webkit-overflow-scrolling:touch;scrollbar-width:none}'
+        '.faq-strip::-webkit-scrollbar{display:none}'
+        '.faq-chip{white-space:nowrap;padding:8px 14px;border-radius:20px;border:1px solid var(--border);'
+        'background:var(--card);color:var(--text);font-weight:700;font-size:12px;cursor:pointer;font-family:inherit}'
+        '#refreshBtn{display:none !important}.refresh-float-btn-force{bottom:128px !important}'
+        'form[style*="align-items:center"] .btn{height:48px;padding:0 18px !important}'
+        '</style>')
+    if _topics:
+        _chips = '<div class="faq-strip">'
+        for _t in _topics:
+            _chips += ('<form method="POST" action="/support/faq/' + str(_t["id"]) + '" style="margin:0;flex:0 0 auto">'
+                       '<button type="submit" class="faq-chip">' + esc(_t["title"]) + '</button></form>')
+        _chips += '</div>'
+        body = body.replace('</div><form method="POST" style="display:flex; gap:8px;">',
+                            _chips + '</div><form method="POST" style="display:flex; gap:8px; align-items:center;">', 1)
+    body += _faq_css
     return page("support_chat", body=body, active="support")
 
 
@@ -4145,17 +4170,47 @@ def admin_deposit_action(did, action):
     flash(msg, "success" if ok else "error")
     return redirect(url_for("admin_deposits"))
 
+_NUM_SETTINGS = {"MIN_DEPOSIT_USD": 0, "REFERRAL_REWARD": 0, "DAILY_BONUS": 0, "TRANSFER_FEE": 0,
+                 "JEEB_RATE_YE": 0.0001, "JEEB_RATE_SA": 0.0001,
+                 "ONECASH_RATE_YE": 0.0001, "ONECASH_RATE_SA": 0.0001}
+
+
+def _validate_setting(k, val):
+    """يرجع نص الخطأ لو القيمة غير صالحة، أو None لو سليمة."""
+    if k == "SITE_NAME" and (not val or len(val) > 40):
+        return "اسم الموقع لازم يكون بين 1 و40 حرف."
+    if k == "SITE_URL" and val and not re.match(r"^https?://[A-Za-z0-9.\-]+(:[0-9]+)?/?$", val):
+        return "SITE_URL لازم يكون رابطاً فقط بدون مسار، مثال: https://example.com"
+    if k == "TG_LOGIN_BOT_USERNAME" and val and not re.match(r"^@?[A-Za-z0-9_]{4,32}$", val):
+        return "يوزر البوت غير صالح (أحرف إنجليزية وأرقام و _ فقط)."
+    if k == "TG_API_ID" and not val.isdigit():
+        return "TG_API_ID لازم أرقام فقط."
+    if k in _NUM_SETTINGS:
+        try:
+            f = float(val)
+        except ValueError:
+            return "%s لازم يكون رقماً (مثال: 0.05)." % k
+        if not (f >= _NUM_SETTINGS[k]) or f > 1000000:
+            return "%s قيمة غير مقبولة (%s)." % (k, val)
+    return None
+
+
 @app.route("/admin/settings", methods=["GET", "POST"])
 @admin_required
 def admin_settings():
     if request.method == "POST":
+        _errs = []
         for k in DEFAULT_SETTINGS.keys():
             if k in request.form:
                 val = request.form[k].strip()
                 if val and set(val) == {chr(8226)}:
                     continue  # نجوم = حقل سري لم يُغيَّر
                 # لا تمسح القيم الحساسة إذا تُركت فارغة
-                if val == "" and k in ("EMAIL_ADDRESS", "EMAIL_PASSWORD", "BINANCE_API_KEY", "BINANCE_API_SECRET", "TG_API_HASH"):
+                if val == "" and k in ("EMAIL_ADDRESS", "EMAIL_PASSWORD", "BINANCE_API_KEY", "BINANCE_API_SECRET", "TG_API_HASH", "GOOGLE_CLIENT_SECRET", "TG_LOGIN_BOT_TOKEN"):
+                    continue
+                _bad = _validate_setting(k, val)
+                if _bad:
+                    _errs.append(_bad)
                     continue
                 set_setting(k, val)
         
@@ -4163,7 +4218,9 @@ def admin_settings():
         set_setting("REFERRAL_ENABLED", "1" if request.form.get("REFERRAL_ENABLED") == "1" else "0")
         # حفظ حالة المكافأة اليومية (checkbox - لو مش موجود يبقى 0)
         set_setting("DAILY_BONUS_ENABLED", "1" if request.form.get("DAILY_BONUS_ENABLED") == "1" else "0")
-        flash("تم حفظ الإعدادات بنجاح.", "success")
+        for _e in _errs:
+            flash(_e, "error")
+        flash("تم حفظ الإعدادات الصحيحة فقط." if _errs else "تم حفظ الإعدادات بنجاح.", "success")
         return redirect(url_for("admin_settings"))
     return page("admin_settings", s=all_settings())
 
@@ -4494,7 +4551,7 @@ def admin_chat(uid):
             '<div style="font-size:10px; color:var(--muted); text-align:' + ta + ';">' + label + ' · ' + m["created_at"][11:16] + '</div>'
             '</div>'
             '<div style="background:' + bg + '; color:' + txt_color + '; padding:12px 16px; border-radius:' + radius + '; font-size:14px; line-height:1.5; box-shadow:0 2px 8px rgba(0,0,0,0.2); word-wrap:break-word; display:flex; align-items:center; justify-content:space-between; gap:8px;">'
-            '<span>' + esc(m["text"]) + '</span>' + read_mark +
+            '<span>' + _bot_text_html(m["text"]) + '</span>' + read_mark +
             '</div>'
             '</div></div>'
         )
@@ -5692,7 +5749,17 @@ def my_number(nid):
         except Exception:
             pass
 
-    return page("my_number", number=n, is_expired=is_expired)
+    _html = page("my_number", number=n, is_expired=is_expired)
+    if not is_expired:
+        import json as _json
+        _js = ("<script>(function(){var nid=%d,cur=%s,path='/my/number/'+nid;"
+               "function chk(){if(location.pathname!==path){clearInterval(iv);return;}if(document.hidden)return;"
+               "fetch('/otp-status/'+nid,{credentials:'same-origin'}).then(function(r){return r.json();})"
+               ".then(function(d){if(d&&d.ok&&d.code&&d.code!==cur){location.reload();}}).catch(function(){});}"
+               "var iv=setInterval(chk,3000);document.addEventListener('visibilitychange',chk);})();</script>"
+               % (nid, _json.dumps(n["last_code"] or "")))
+        _html = _html.replace("</body>", _js + "</body>", 1)
+    return _html
 
 
 
@@ -6004,6 +6071,31 @@ def deposit_binance():
 
 
 
+_otp_workers = {}
+_otp_workers_lock = threading.Lock()
+
+
+def _start_otp_worker(user_id, number_id, since_ts):
+    """يشغّل بحثاً بالخلفية 3 دقائق لهذا الرقم، ولا يكرره لو كان شغالاً."""
+    now = time.time()
+    with _otp_workers_lock:
+        if _otp_workers.get(number_id, 0) > now:
+            return
+        _otp_workers[number_id] = now + 185
+    threading.Thread(target=auto_fetch_otp, args=(user_id, number_id, 180, 4, since_ts), daemon=True).start()
+
+
+@app.route("/otp-status/<int:nid>")
+@login_required
+def otp_status(nid):
+    u = current_user()
+    n = db().execute("SELECT last_code FROM numbers WHERE id=? AND buyer_id=? AND COALESCE(hidden_for_buyer,0)=0",
+                     (nid, u["user_id"])).fetchone()
+    if not n:
+        return jsonify({"ok": False}), 404
+    return jsonify({"ok": True, "code": n["last_code"] or ""})
+
+
 @app.route("/fetch-otp/<int:nid>", methods=["POST"])
 @login_required
 def fetch_otp_route(nid):
@@ -6037,6 +6129,7 @@ def fetch_otp_route(nid):
     req_time = _now
     db().execute("UPDATE numbers SET request_time=? WHERE id=?", (req_time, nid))
     db().commit()
+    _start_otp_worker(u["user_id"], nid, req_time - 120)
 
     platform = (n["platform"] or "").lower()
     
@@ -6216,7 +6309,7 @@ def mask_phone(phone):
     return prefix + lock_svg + suffix
 
 
-def auto_fetch_otp(user_id, number_id, max_seconds=300, interval=5):
+def auto_fetch_otp(user_id, number_id, max_seconds=300, interval=5, since_override=0):
     """دالة خلفية تبحث عن الكود تلقائياً بعد الشراء (مع فلترة بالتاريخ)"""
     start_time = time.time()
     attempt = 0
@@ -6232,6 +6325,8 @@ def auto_fetch_otp(user_id, number_id, max_seconds=300, interval=5):
     except Exception:
         pass
     
+    if since_override:
+        since_ts = since_override
     # نحفظ وقت الشراء الأصلي عشان ما ناخذ كود قديم
     initial_code = None
     try:
@@ -6514,7 +6609,7 @@ def page(name, active="", **ctx):
 <div style="text-align:center; padding: 30px 0 20px 0; width: 100%;">
   <div style="display:inline-flex; align-items:center; gap:8px; background:var(--card); border:1px solid var(--border); padding:10px 18px; border-radius:30px; font-size:12px; font-weight:700; color:var(--muted); box-shadow:0 4px 12px rgba(0,0,0,0.2);">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--primary2)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-    <span>MATARI STORE © 2026</span>
+    <span>{esc(get_setting("SITE_NAME", "MATARI STORE"))} © 2026</span>
   </div>
 </div>
 {get_notif_btn()}
@@ -7763,6 +7858,7 @@ def page(name, active="", **ctx):
                   إنشاء الحساب
                 </button>
               </form>
+              {_social_buttons_html()}
               <div class="register-footer">
                 عندك حساب؟ <a href="/login">سجّل دخول</a>
               </div>
@@ -8082,6 +8178,7 @@ def page(name, active="", **ctx):
                 </button>
               </form>
               
+              {_social_buttons_html()}
               <div class="login-divider"><span style="font-size: 14px; font-weight: 800; letter-spacing: 2px; color: #6b8ab8;">أو</span></div>
               <a href="/register" class="login-register-btn">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
@@ -8680,6 +8777,7 @@ def page(name, active="", **ctx):
             {tile("/admin/settings", "الإعدادات", '<svg viewBox="0 0 24 24" fill="none" stroke="#818cf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>', "var(--primary2)")}
                         
             {tile("/admin/icons", "الأيقونات", '<svg viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>', "var(--success)")}
+            {tile("/admin/designer", "استوديو التصميم", '<svg viewBox="0 0 24 24" fill="none" stroke="#a855f7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="8" cy="10" r="1.2"/><circle cx="12" cy="7.5" r="1.2"/><circle cx="16" cy="10" r="1.2"/><path d="M12 21a2 2 0 0 1 0-4h2a2 2 0 0 0 0-4"/></svg>')}
             {tile("/admin/buy-prices", "أسعار الشراء", '<svg viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>', "var(--success)")}
             {tile("/admin/pending_sellers", "أرقام المستخدمين", '<svg viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>', "var(--warn)", pending_numbers)}
             {tile("/admin/sold", "الأرقام المباعة", '<svg viewBox="0 0 24 24" fill="none" stroke="#818cf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>', "var(--primary2)")}
@@ -8689,6 +8787,7 @@ def page(name, active="", **ctx):
             {tile("/admin/welcome-sound", "صوت الترحيب", ico("settings", 24), "var(--primary)")}
             {tile("/admin/bulk-delete", "الحذف الجماعي", ico("trash", 24), "var(--danger)")}
             {tile("/admin/stamps", "الختوم", ico("star", 24), "var(--warn)")}
+            {tile("/admin/faq", "الرد التلقائي", ico("message", 24), "var(--success)")}
           </div>
         </div>'''
         body += _BACKUP_PROGRESS_BLOCK
@@ -8792,7 +8891,7 @@ def page(name, active="", **ctx):
             eye_btn = ""
             if is_secret and real_val:
                 eye_btn = (
-                    '<button type="button" onclick="toggleEye(this)" data-real="' + str(real_val) + '" '
+                    '<button type="button" onclick="toggleEye(this)" data-real="' + esc(real_val) + '" '
                     'style="position:absolute; left:10px; top:50%; transform:translateY(-50%); '
                     'background:transparent; border:none; cursor:pointer; color:var(--muted); padding:4px;">'
                     '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
@@ -8812,7 +8911,7 @@ def page(name, active="", **ctx):
                 '<span style="font-size:10px; font-family:monospace; color:var(--primary2); background:rgba(99,102,241,0.1); padding:2px 6px; border-radius:4px;">' + key + '</span>'
                 '</div>'
                 '<div style="position:relative;">'
-                '<input name="' + key + '" type="' + ("password" if is_secret else "text") + '" value="' + str(display_val) + '" '
+                '<input name="' + key + '" type="' + ("password" if is_secret else "text") + '" value="' + esc(display_val) + '" '
                 'style="width:100%; padding:10px' + (' 36px' if is_secret else '') + '; background:var(--card); color:var(--text); '
                 'border:1px solid var(--border); border-radius:8px; font-family:monospace; ' + dir_style + '">'
                 + eye_btn +
@@ -8856,6 +8955,18 @@ def page(name, active="", **ctx):
         parts.append('<div style="font-size:18px; font-weight:900; color:var(--primary2); margin-bottom:16px; display:flex; align-items:center; gap:8px;">' + ico("telegram", 22) + ' إعدادات تيليجرام</div>')
         parts.append(make_field("TG_API_ID", "Telegram API ID", "معرف التطبيق من my.telegram.org"))
         parts.append(make_field("TG_API_HASH", "Telegram API Hash", "الهاش السري من my.telegram.org", is_secret=True))
+        parts.append('</div>')
+
+        # قسم الدخول السريع (Google / تلغرام)
+        parts.append('<div class="card" style="margin-bottom:20px;">')
+        parts.append('<div style="font-size:18px; font-weight:900; color:var(--primary2); margin-bottom:16px; display:flex; align-items:center; gap:8px;">' + ico("shield", 20) + 'الدخول السريع (Google / تلغرام)</div>')
+        parts.append(make_field("SITE_URL", "رابط الموقع العام", "مثال: https://example.com (بدون / في النهاية). لازم https للتشغيل الفعلي."))
+        parts.append(make_field("GOOGLE_CLIENT_ID", "Google Client ID", "من Google Cloud Console > Credentials."))
+        parts.append(make_field("GOOGLE_CLIENT_SECRET", "Google Client Secret", "السر الخاص بالـ OAuth Client.", is_secret=True))
+        parts.append('<div style="font-size:12px; color:var(--muted); margin:-6px 0 14px 0; direction:ltr; text-align:left; word-break:break-all;">Redirect URI: ' + esc((s.get("SITE_URL", "") or "https://YOUR-DOMAIN").rstrip("/")) + '/auth/google/callback</div>')
+        parts.append(make_field("TG_LOGIN_BOT_USERNAME", "يوزر بوت تسجيل الدخول", "بدون @، من BotFather. لازم تضبط الدومين بـ /setdomain."))
+        parts.append(make_field("TG_LOGIN_BOT_TOKEN", "توكن بوت تسجيل الدخول", "من BotFather. يفضّل بوت مخصص للدخول فقط.", is_secret=True))
+        parts.append('<div style="font-size:12px; color:var(--muted);">الأزرار تظهر في صفحتي الدخول والتسجيل بعد الحفظ. متغيرات البيئة (إن وُجدت) لها الأولوية.</div>')
         parts.append('</div>')
 
         # قسم عام
@@ -9554,7 +9665,7 @@ function changePlatform(nid) {
 <div style="text-align:center; padding: 30px 0 20px 0; width: 100%;">
   <div style="display:inline-flex; align-items:center; gap:8px; background:var(--card); border:1px solid var(--border); padding:10px 18px; border-radius:30px; font-size:12px; font-weight:700; color:var(--muted); box-shadow:0 4px 12px rgba(0,0,0,0.2);">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--primary2)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-    <span>MATARI STORE © 2026</span>
+    <span>{esc(get_setting("SITE_NAME", "MATARI STORE"))} © 2026</span>
   </div>
 </div>
 {get_notif_btn()}
@@ -10850,6 +10961,7 @@ CREATE TABLE IF NOT EXISTS feature_registry(
 
 # أعمدة يحتاجها الكود ولم تكن في تعريف SCHEMA القديم (تُضاف لو ناقصة)
 EXTRA_COLUMNS = [
+    ("users", "telegram_id", "INTEGER"),
     ("numbers", "hidden_for_buyer", "INTEGER DEFAULT 0"),
     ("users", "avatar", "TEXT"),
     ("users", "captcha_passed", "INTEGER DEFAULT 0"),
@@ -12402,6 +12514,7 @@ def _stamp_badges_html(n):
 
 def _stamps_bootstrap():
     d = db()
+    d.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_tg ON users(telegram_id)")
     if get_setting("COUNTRY_FIX_2", "") != "1":
         for _r in d.execute("SELECT id, phone, country FROM numbers WHERE country='دول أخرى' OR country IS NULL OR country=''").fetchall():
             _c = _tg_country(_r["phone"]) if _r["phone"] else "دول أخرى"
@@ -13078,6 +13191,553 @@ def _low_stock_banner():
             '<div style="margin-top:6px">' + items + '</div></div></div>')
 
 
+# ============================================================
+# جسر البوت: حساب واحد للموقع والبوت (يحتاج متغير BRIDGE_SECRET)
+# ============================================================
+def _bridge_ok():
+    import hmac
+    key = os.environ.get("BRIDGE_SECRET", "")
+    if not key:
+        return False
+    return hmac.compare_digest(request.headers.get("X-Bridge-Key", ""), key)
+
+
+def _bridge_out(row):
+    return {"ok": True, "linked": True, "user_id": row["user_id"], "username": row["username"],
+            "custom_id": row["custom_id"],
+            "balance": float(row["balance"] or 0), "is_admin": bool(row["is_admin"]),
+            "is_banned": bool(row["is_banned"])}
+
+
+@app.route("/api/bridge/login", methods=["POST"])
+def bridge_login():
+    if not _bridge_ok():
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    d = request.get_json(silent=True) or {}
+    tg = d.get("telegram_id")
+    ident = (d.get("username") or "").strip()
+    pw = d.get("password") or ""
+    if not tg or not ident or not pw:
+        return jsonify({"ok": False, "error": "missing"}), 400
+    row = db().execute("SELECT * FROM users WHERE username=? OR email=?", (ident, ident.lower())).fetchone()
+    if not row or not check_password_hash(row["password_hash"], pw):
+        return jsonify({"ok": False, "error": "bad_credentials"}), 401
+    if row["is_banned"]:
+        return jsonify({"ok": False, "error": "banned"}), 403
+    taken = db().execute("SELECT user_id FROM users WHERE telegram_id=? AND user_id<>?",
+                         (int(tg), row["user_id"])).fetchone()
+    if taken:
+        return jsonify({"ok": False, "error": "telegram_taken"}), 409
+    db().execute("UPDATE users SET telegram_id=? WHERE user_id=?", (int(tg), row["user_id"]))
+    db().commit()
+    row = db().execute("SELECT * FROM users WHERE user_id=?", (row["user_id"],)).fetchone()
+    audit("bridge_login", "tg=%s user=%s" % (tg, row["username"]))
+    return jsonify(_bridge_out(row))
+
+
+@app.route("/api/bridge/register", methods=["POST"])
+def bridge_register():
+    if not _bridge_ok():
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    d = request.get_json(silent=True) or {}
+    tg = d.get("telegram_id")
+    user = (d.get("username") or "").strip()[:30]
+    email = (d.get("email") or "").strip()
+    pw = d.get("password") or ""
+    if not tg or not user or not email or len(pw) < 6:
+        return jsonify({"ok": False, "error": "missing"}), 400
+    if db().execute("SELECT user_id FROM users WHERE telegram_id=?", (int(tg),)).fetchone():
+        return jsonify({"ok": False, "error": "telegram_taken"}), 409
+    res = create_user(user, email, pw)
+    if not res:
+        return jsonify({"ok": False, "error": "exists"}), 409
+    uid = res[0]
+    db().execute("UPDATE users SET telegram_id=? WHERE user_id=?", (int(tg), uid))
+    db().commit()
+    row = db().execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
+    audit("bridge_register", "tg=%s user=%s" % (tg, user))
+    return jsonify(_bridge_out(row))
+
+
+@app.route("/api/bridge/me")
+def bridge_me():
+    if not _bridge_ok():
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    tg = request.args.get("telegram_id", type=int)
+    row = db().execute("SELECT * FROM users WHERE telegram_id=?", (tg,)).fetchone() if tg else None
+    if not row:
+        return jsonify({"ok": False, "linked": False}), 404
+    return jsonify(_bridge_out(row))
+
+
+@app.route("/api/bridge/transfer", methods=["POST"])
+def bridge_transfer():
+    """تحويل رصيد من حساب البوت (الراسل بالتيليجرام) إلى مستخدم بالآيدي المخصص. نفس قواعد /transfer."""
+    if not _bridge_ok():
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    d = request.get_json(silent=True) or {}
+    tg = d.get("telegram_id")
+    to_custom = str(d.get("to_custom_id") or "").strip()
+    try:
+        amt = round(float(d.get("amount") or 0), 2)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bad_amount"}), 400
+    if not tg or not to_custom:
+        return jsonify({"ok": False, "error": "missing"}), 400
+    me = db().execute("SELECT * FROM users WHERE telegram_id=?", (int(tg),)).fetchone()
+    if not me:
+        return jsonify({"ok": False, "error": "not_linked"}), 404
+    fee = get_fee()
+    if amt <= fee:
+        return jsonify({"ok": False, "error": "amount_too_small", "fee": fee}), 400
+    target = db().execute("SELECT * FROM users WHERE custom_id=?", (to_custom,)).fetchone()
+    if not target:
+        return jsonify({"ok": False, "error": "target_not_found"}), 404
+    if target["user_id"] == me["user_id"]:
+        return jsonify({"ok": False, "error": "self_transfer"}), 400
+    if target["is_banned"]:
+        return jsonify({"ok": False, "error": "target_banned"}), 403
+    total = round(amt + fee, 4)
+    if me["balance"] < total:
+        return jsonify({"ok": False, "error": "insufficient", "needed": total}), 402
+    net = round(amt - fee, 4)
+    con = db()
+    try:
+        con.execute("BEGIN")
+        upd = con.execute("UPDATE users SET balance=balance-? WHERE user_id=? AND balance>=?",
+                          (total, me["user_id"], total)).rowcount
+        if upd != 1:
+            con.execute("ROLLBACK")
+            return jsonify({"ok": False, "error": "insufficient"}), 402
+        con.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (net, target["user_id"]))
+        con.execute("INSERT INTO transfers(from_id,to_id,amount,fee) VALUES(?,?,?,?)",
+                    (me["user_id"], target["user_id"], amt, fee))
+        con.commit()
+    except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except Exception:
+            pass
+        return jsonify({"ok": False, "error": "tx_failed"}), 500
+    make_safe_backup()
+    audit("transfer_out", "bridge to=%s amt=%s fee=%s" % (to_custom, amt, fee))
+    return jsonify({"ok": True, "net": net, "fee": fee, "to": target["username"],
+                    "target_tg": target["telegram_id"]})
+
+
+
+# ============================================================
+# الرد التلقائي في الدعم الفني (FAQ): كلمات مفتاحية -> إجابة جاهزة
+# ============================================================
+_FAQ_DEFAULTS = [
+    ("شحن,رصيد,ايداع,اشحن,فاوتشر", "لشحن رصيدك: ادخل حسابي ثم شحن واختر الطريقة (جيب، ون كاش، بينانس، او كود فاوتشر). بينانس يتأكد تلقائياً، والباقي يضاف بعد مراجعة الادارة."),
+    ("كود,otp,سحب,ما وصل,ماجاني", "لسحب الكود: حسابي ثم أرقامي، افتح الرقم واضغط سحب الكود الآن. تأكد انك طلبت الكود من التطبيق اولاً، والسحب متاح 3 ايام من الشراء."),
+    ("سعر,اسعار,بكم", "اسعار الارقام تظهر في المتجر حسب الدولة والمنصة، وتقدر تستخدم كوبون خصم او مستويات VIP."),
+    ("بيع,ابيع,بيع رقم", "لبيع رقم تيليجرام: ادخل المتجر واضغط بيع رقم، اكتب الرقم وادخل الكود. بعد مراجعة الادارة يضاف المبلغ لرصيدك خلال 24 ساعة."),
+    ("تحويل,حول,ارسال رصيد", "تحويل الرصيد: حسابي ثم تحويل، ادخل آيدي المستلم (8 ارقام) والمبلغ. توجد رسوم تحويل بسيطة تظهر في الصفحة."),
+    ("كوبون,خصم", "ادخل كود الخصم في صفحة تأكيد الشراء واضغط تطبيق."),
+    ("احاله,رابط الدعوه", "رابط الاحالة في حسابي ثم الاحالات، وتحصل على مكافأة عند تسجيل صديقك."),
+    ("مكافاه,هديه,يومي", "المكافأة اليومية من حسابي، زر استلام المكافأة مرة كل يوم."),
+]
+
+
+def _bot_split(text):
+    t = str(text or "")
+    for p in ("[bot] ", "🤖 رد تلقائي: ", "🤖 رد تلقائي:", "🤖 ", "🤖"):
+        if t.startswith(p):
+            return True, t[len(p):].strip()
+    return False, t
+
+
+_BOT_SVG = ('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+            'stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/>'
+            '<path d="M12 8V5"/><circle cx="12" cy="4" r="1"/><circle cx="9" cy="14" r="1" fill="currentColor"/>'
+            '<circle cx="15" cy="14" r="1" fill="currentColor"/><path d="M2 13v3M22 13v3"/></svg>')
+
+
+def _bot_text_html(text):
+    is_bot, clean = _bot_split(text)
+    if not is_bot:
+        return esc(text)
+    return ('<span style="display:inline-flex;align-items:center;gap:5px;font-size:10px;font-weight:900;color:#06b6d4;'
+            'background:rgba(6,182,212,.14);border:1px solid rgba(6,182,212,.35);padding:2px 8px;border-radius:20px;'
+            'margin-bottom:6px">' + _BOT_SVG + 'رد آلي</span><span style="display:block">' + esc(clean) + '</span>')
+
+
+def _faq_norm(t):
+    t = str(t or "").lower()
+    t = re.sub(r"[\u064B-\u0652\u0640]", "", t)
+    for a, b in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي")):
+        t = t.replace(a, b)
+    return t
+
+
+def _faq_ensure():
+    con = db()
+    con.execute("CREATE TABLE IF NOT EXISTS support_faq(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "keywords TEXT NOT NULL, answer TEXT NOT NULL, is_active INTEGER DEFAULT 1, "
+                "hits INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')))")
+    if "title" not in [r[1] for r in con.execute("PRAGMA table_info(support_faq)")]:
+        con.execute("ALTER TABLE support_faq ADD COLUMN title TEXT DEFAULT ''")
+    con.commit()
+    if get_setting("FAQ_SEEDED", "") != "1":
+        for k, a in _FAQ_DEFAULTS:
+            con.execute("INSERT INTO support_faq(keywords, answer) VALUES(?,?)", (k, a))
+        con.commit()
+        set_setting("FAQ_SEEDED", "1")
+
+
+def _faq_auto_reply(tid, text):
+    """يرد تلقائياً لو وجد تطابقاً. لا يكسر الدعم أبداً لو حصل خطأ."""
+    try:
+        if get_setting("FAQ_ENABLED", "1") != "1":
+            return
+        _faq_ensure()
+        nt = _faq_norm(text)
+        best, best_score = None, 0
+        for r in db().execute("SELECT * FROM support_faq WHERE is_active=1").fetchall():
+            score = 0
+            for k in re.split(r"[,،\n]", r["keywords"] or ""):
+                k = _faq_norm(k).strip()
+                if k and k in nt:
+                    score += len(k)
+            if score > best_score:
+                best, best_score = r, score
+        if best:
+            db().execute("INSERT INTO ticket_messages(ticket_id, sender, text, is_read) VALUES(?,?,?,1)",
+                         (tid, "admin", "[bot] " + best["answer"]))
+            db().execute("UPDATE support_faq SET hits=hits+1 WHERE id=?", (best["id"],))
+            db().commit()
+    except Exception as e:
+        log.warning("[FAQ] فشل الرد التلقائي: %s", e)
+
+
+@app.route("/support/faq/<int:fid>", methods=["POST"])
+@login_required
+def support_faq_pick(fid):
+    u = current_user()
+    _faq_ensure()
+    r = db().execute("SELECT * FROM support_faq WHERE id=? AND is_active=1", (fid,)).fetchone()
+    if r and (r["title"] or "").strip():
+        t = db().execute("SELECT id FROM tickets WHERE user_id=? AND status='open' ORDER BY id DESC LIMIT 1",
+                         (u["user_id"],)).fetchone()
+        if not t:
+            cur = db().execute("INSERT INTO tickets(user_id,subject,message,status) VALUES(?,?,?,'open')",
+                               (u["user_id"], "محادثة دعم", ""))
+            tid = cur.lastrowid
+        else:
+            tid = t["id"]
+        db().execute("INSERT INTO ticket_messages(ticket_id, sender, text, is_read) VALUES(?,?,?,1)",
+                     (tid, "user", r["title"]))
+        db().execute("INSERT INTO ticket_messages(ticket_id, sender, text, is_read) VALUES(?,?,?,1)",
+                     (tid, "admin", "[bot] " + r["answer"]))
+        db().execute("UPDATE support_faq SET hits=hits+1 WHERE id=?", (fid,))
+        db().commit()
+    return redirect(url_for("support"))
+
+
+@app.route("/admin/faq", methods=["GET", "POST"])
+@admin_required
+def admin_faq():
+    _faq_ensure()
+    if request.method == "POST":
+        act = request.form.get("action", "")
+        fid = request.form.get("id", "")
+        if act == "add":
+            title = request.form.get("title", "").strip()[:60]
+            ans = request.form.get("answer", "").strip()[:800]
+            kw = request.form.get("keywords", "").strip()[:300]
+            if title and ans:
+                db().execute("INSERT INTO support_faq(keywords, answer, title) VALUES(?,?,?)", (kw, ans, title))
+                db().commit()
+                flash("تمت إضافة الزر.", "success")
+            else:
+                flash("اسم الزر والإجابة مطلوبان.", "error")
+        elif act == "delete" and fid.isdigit():
+            db().execute("DELETE FROM support_faq WHERE id=?", (int(fid),))
+            db().commit()
+            flash("تم الحذف.", "success")
+        elif act == "toggle" and fid.isdigit():
+            db().execute("UPDATE support_faq SET is_active=1-is_active WHERE id=?", (int(fid),))
+            db().commit()
+        elif act == "edit" and fid.isdigit():
+            title = request.form.get("title", "").strip()[:60]
+            ans = request.form.get("answer", "").strip()[:800]
+            kw = request.form.get("keywords", "").strip()[:300]
+            if ans:
+                db().execute("UPDATE support_faq SET title=?, answer=?, keywords=? WHERE id=?",
+                             (title, ans, kw, int(fid)))
+                db().commit()
+                flash("تم الحفظ.", "success")
+        elif act == "global":
+            set_setting("FAQ_ENABLED", "1" if request.form.get("enabled") == "on" else "0")
+            flash("تم حفظ حالة الرد بالكلمات.", "success")
+        return redirect(url_for("admin_faq"))
+    on = get_setting("FAQ_ENABLED", "1") == "1"
+    rows = db().execute("SELECT * FROM support_faq ORDER BY id").fetchall()
+    inp = "width:100%;background:var(--bg2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:8px;font-family:inherit"
+    items = ""
+    for r in rows:
+        st = "شغال" if r["is_active"] else "متوقف"
+        items += ('<div class="card" style="padding:12px;margin-bottom:10px">'
+                  '<form method="POST" style="margin:0"><input type="hidden" name="action" value="edit">'
+                  '<input type="hidden" name="id" value="' + str(r["id"]) + '">'
+                  '<input name="title" value="' + esc(r["title"] or "") + '" maxlength="60" placeholder="اسم الزر (فاضي = ما يظهر كزر)" style="' + inp + '">'
+                  '<textarea name="answer" rows="3" maxlength="800" style="' + inp + '">' + esc(r["answer"]) + '</textarea>'
+                  '<input name="keywords" value="' + esc(r["keywords"] or "") + '" maxlength="300" placeholder="كلمات للرد التلقائي (اختياري)" style="' + inp + '">'
+                  '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+                  '<button class="btn btn-sm" type="submit">حفظ</button>'
+                  '<span style="color:var(--muted);font-size:12px">استُخدم ' + str(r["hits"]) + ' مرة · ' + st + '</span></div></form>'
+                  '<div style="display:flex;gap:8px;margin-top:8px">'
+                  '<form method="POST" style="margin:0"><input type="hidden" name="action" value="toggle">'
+                  '<input type="hidden" name="id" value="' + str(r["id"]) + '">'
+                  '<button class="btn btn-sm btn-ghost" type="submit">تشغيل/إيقاف</button></form>'
+                  '<form method="POST" style="margin:0" onsubmit="return confirm(\'حذف؟\')">'
+                  '<input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="' + str(r["id"]) + '">'
+                  '<button class="btn btn-sm" type="submit" style="background:rgba(239,68,68,.15);color:#ef4444;'
+                  'border:1px solid rgba(239,68,68,.35)">حذف</button></form></div></div>')
+    if not items:
+        items = '<div class="card" style="text-align:center;color:var(--muted)">لا توجد أزرار.</div>'
+    body = ('<div class="container" style="max-width:720px"><div class="section-title">أزرار الدعم والرد التلقائي</div>'
+            '<form method="POST" class="card" style="padding:14px;margin-bottom:14px">'
+            '<div style="font-weight:900;margin-bottom:8px">إضافة زر جديد</div>'
+            '<input type="hidden" name="action" value="add">'
+            '<input name="title" required maxlength="60" placeholder="اسم الزر (مثال: ما وصلني الكود)" style="' + inp + '">'
+            '<textarea name="answer" required rows="3" maxlength="800" placeholder="الرد اللي يجي للمستخدم" style="' + inp + '"></textarea>'
+            '<input name="keywords" maxlength="300" placeholder="اختياري: كلمات مفتاحية للرد التلقائي (كود,otp,سحب)" style="' + inp + '">'
+            '<button class="btn" type="submit">إضافة</button></form>'
+            '<form method="POST" class="card" style="padding:14px;margin-bottom:14px;display:flex;gap:12px;align-items:center">'
+            '<input type="hidden" name="action" value="global">'
+            '<label style="display:flex;gap:8px;align-items:center;font-weight:800"><input type="checkbox" name="enabled"'
+            + (" checked" if on else "") + ' style="width:18px;height:18px"> الرد التلقائي بالكلمات شغال</label>'
+            '<button class="btn btn-sm" type="submit">حفظ</button></form>'
+            + items +
+            '<div style="margin-top:12px"><a href="/admin" class="btn btn-ghost btn-sm">رجوع للوحة</a></div></div>')
+    return page("admin_faq", body=body)
+
+
+# ===== SOCIAL-LOGIN (Google + Telegram) =====
+# لحذف الميزة: احذف هذه الكتلة كلها وسطرَي {_social_buttons_html()} من قالبي login و register.
+# الإعدادات من متغيرات البيئة: SITE_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
+# TG_LOGIN_BOT_TOKEN, TG_LOGIN_BOT_USERNAME. بدونها لا يظهر أي زر.
+import hmac as _hmac, hashlib as _hashlib
+from urllib.parse import urlencode as _sl_urlencode, quote as _sl_quote
+
+
+def _sl_get(name):
+    # SL-ADMIN-SETTINGS: متغير البيئة له الأولوية، وإلا القيمة من إعدادات الأدمن
+    v = (os.environ.get(name) or "").strip()
+    if v:
+        return v
+    try:
+        return (get_setting(name, "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _sl_cfg():
+    return {
+        "base": _sl_get("SITE_URL").rstrip("/"),
+        "g_id": _sl_get("GOOGLE_CLIENT_ID"),
+        "g_secret": _sl_get("GOOGLE_CLIENT_SECRET"),
+        "tg_token": _sl_get("TG_LOGIN_BOT_TOKEN"),
+        "tg_bot": _sl_get("TG_LOGIN_BOT_USERNAME").lstrip("@"),
+    }
+
+
+def _sl_ensure():
+    con = db()
+    con.execute("CREATE TABLE IF NOT EXISTS user_oauth(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "provider TEXT NOT NULL, provider_uid TEXT NOT NULL, user_id INTEGER NOT NULL, "
+                "email TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+                "UNIQUE(provider, provider_uid))")
+    con.commit()
+
+
+def _social_buttons_html():
+    # SL-UI-V2: تصميم موحّد لأزرار الدخول السريع
+    try:
+        c = _sl_cfg()
+        if not c["base"]:
+            return ""
+        ref = (request.args.get("ref") or "").strip()[:64]
+        q = ("?ref=" + _sl_quote(ref, safe="")) if ref else ""
+        btns = ""
+        if c["g_id"] and c["g_secret"]:
+            btns += ('<a class="sl-btn sl-g" href="/auth/google' + q + '">'
+                     '<svg width="20" height="20" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.9 2.4 30.4 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/>'
+                     '<path fill="#4285F4" d="M46.1 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.4c-.5 2.9-2.2 5.3-4.6 6.9l7.4 5.7c4.3-4 6.9-9.9 6.9-17.1z"/>'
+                     '<path fill="#FBBC05" d="M10.5 28.7c-.5-1.4-.8-2.9-.8-4.7s.3-3.3.8-4.7l-7.9-6.1C.9 16.4 0 20.1 0 24s.9 7.6 2.6 10.8l7.9-6.1z"/>'
+                     '<path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.4-5.7c-2.1 1.4-4.8 2.3-8.5 2.3-6.3 0-11.6-4.1-13.5-9.8l-7.9 6.1C6.5 42.6 14.6 48 24 48z"/></svg>'
+                     '<span>Google</span></a>')
+        bot_id = c["tg_token"].split(":")[0] if ":" in c["tg_token"] else ""
+        js = ""
+        if bot_id.isdigit() and c["tg_bot"]:
+            btns += ('<button type="button" class="sl-btn sl-t" onclick="matariTgLogin()">'
+                     '<svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><path d="M9.78 18.65l.28-4.23 7.68-6.92c.34-.31-.07-.46-.52-.19L7.74 13.3 3.64 12c-.88-.25-.89-.86.2-1.3l15.97-6.16c.73-.33 1.43.18 1.15 1.3l-2.72 12.81c-.19.91-.74 1.13-1.5.71L12.6 16.3l-1.99 1.93c-.23.23-.42.42-.83.42z"/></svg>'
+                     '<span>Telegram</span></button>')
+            js = ('<script src="https://telegram.org/js/telegram-widget.js?22"></script>'
+                  '<script>function matariTgLogin(){'
+                  'if(!(window.Telegram&&Telegram.Login)){alert("تعذّر تحميل تلغرام، تحقق من الاتصال.");return;}'
+                  'Telegram.Login.auth({bot_id:' + bot_id + ',request_access:false},function(u){'
+                  'if(!u){return;}var p=new URLSearchParams();'
+                  '["id","first_name","last_name","username","photo_url","auth_date","hash"].forEach(function(k){'
+                  'if(u[k]!==undefined&&u[k]!==null){p.append(k,u[k]);}});'
+                  'var r=new URLSearchParams(location.search).get("ref");if(r){p.append("ref",r);}'
+                  'location.href="/auth/telegram?"+p.toString();});}</script>')
+        if not btns:
+            return ""
+        css = ('<style>.sl-wrap{margin-top:18px}'
+               '.sl-div{display:flex;align-items:center;gap:10px;color:#6b8ab8;font-size:12px;font-weight:700}'
+               '.sl-div:before,.sl-div:after{content:"";flex:1;height:1px;background:rgba(107,138,184,.3)}'
+               '.sl-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:12px}'
+               '.sl-btn{display:flex;align-items:center;justify-content:center;gap:9px;height:48px;border-radius:14px;'
+               'border:1px solid rgba(255,255,255,.12);font-weight:800;font-size:14px;text-decoration:none;cursor:pointer;'
+               'font-family:inherit;transition:transform .15s,box-shadow .15s;box-sizing:border-box}'
+               '.sl-btn:hover{box-shadow:0 6px 18px rgba(0,212,255,.25)}.sl-btn:active{transform:scale(.97)}'
+               '.sl-g{background:#fff;color:#1f1f1f}'
+               '.sl-t{background:linear-gradient(135deg,#2AABEE,#229ED9);color:#fff;border-color:transparent}</style>')
+        return (css + '<div class="sl-wrap"><div class="sl-div"><span>أو المتابعة عبر</span></div>'
+                '<div class="sl-grid">' + btns + '</div></div>' + js)
+    except Exception:
+        log.exception("[SOCIAL] buttons")
+        return ""
+
+
+def _sl_login_or_create(provider, puid, display, email=""):
+    _sl_ensure()
+    puid = str(puid)
+    row = db().execute("SELECT user_id FROM user_oauth WHERE provider=? AND provider_uid=?",
+                       (provider, puid)).fetchone()
+    ref_code = (session.get("oauth_ref") or "").strip()
+    uid = None
+    custom_id = None
+    if row:
+        u = get_user(row["user_id"])
+        if u:
+            if is_banned(u):
+                flash("حسابك محظور.", "error")
+                return redirect(url_for("login"))
+            uid = u["user_id"]
+    if uid is None:
+        referred_by = None
+        if ref_code:
+            rr = db().execute("SELECT user_id FROM users WHERE username=?", (ref_code,)).fetchone()
+            if rr:
+                referred_by = rr["user_id"]
+        base = re.sub(r"[^A-Za-z0-9_]", "", display or "")[:14]
+        if len(base) < 3:
+            base = (base + "user")[:14]
+        for _ in range(10):
+            uname = base + str(random.randint(1000, 9999))
+            uid, _rk, custom_id = create_user(uname, uname.lower() + "@matari.local",
+                                              secrets.token_urlsafe(24), referred_by)
+            if uid:
+                break
+        if not uid:
+            flash("تعذّر إنشاء الحساب، حاول مرة ثانية.", "error")
+            return redirect(url_for("login"))
+        if row:
+            db().execute("UPDATE user_oauth SET user_id=? WHERE provider=? AND provider_uid=?",
+                         (uid, provider, puid))
+        else:
+            db().execute("INSERT INTO user_oauth(provider, provider_uid, user_id, email) VALUES(?,?,?,?)",
+                         (provider, puid, uid, (email or "")[:120]))
+        db().commit()
+        if referred_by and get_setting("REFERRAL_ENABLED", "1") == "1":
+            try:
+                reward = float(get_setting("REFERRAL_REWARD", "0.001"))
+                db().execute("UPDATE users SET balance=balance+?, referral_earnings=referral_earnings+? WHERE user_id=?",
+                             (reward, reward, referred_by))
+                db().commit()
+            except Exception:
+                log.exception("[SOCIAL] referral credit")
+    session.clear()
+    session["user_id"] = uid
+    session.permanent = True
+    if custom_id:
+        flash("أهلاً بيك! آيديك: %s" % custom_id, "success")
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/auth/google")
+def auth_google():
+    c = _sl_cfg()
+    if not (c["base"] and c["g_id"] and c["g_secret"]):
+        flash("الدخول عبر Google غير مفعّل.", "error")
+        return redirect(url_for("login"))
+    st = secrets.token_urlsafe(24)
+    session["sl_state"] = st
+    ref = (request.args.get("ref") or "").strip()[:64]
+    if ref:
+        session["oauth_ref"] = ref
+    qs = _sl_urlencode({"client_id": c["g_id"], "redirect_uri": c["base"] + "/auth/google/callback",
+                        "response_type": "code", "scope": "openid email profile",
+                        "state": st, "prompt": "select_account"})
+    return redirect("https://accounts.google.com/o/oauth2/v2/auth?" + qs)
+
+
+@app.route("/auth/google/callback")
+def auth_google_callback():
+    c = _sl_cfg()
+    st = session.pop("sl_state", "")
+    got = request.args.get("state", "")
+    if (not (c["base"] and c["g_id"] and c["g_secret"]) or request.args.get("error")
+            or not st or not _hmac.compare_digest(st, got)):
+        flash("فشل الدخول عبر Google، حاول مرة ثانية.", "error")
+        return redirect(url_for("login"))
+    try:
+        import requests
+        tr = requests.post("https://oauth2.googleapis.com/token", data={
+            "code": request.args.get("code", ""), "client_id": c["g_id"], "client_secret": c["g_secret"],
+            "redirect_uri": c["base"] + "/auth/google/callback", "grant_type": "authorization_code"}, timeout=12)
+        tok = (tr.json() or {}).get("access_token")
+        if not tok:
+            raise ValueError("no token")
+        ir = requests.get("https://openidconnect.googleapis.com/v1/userinfo",
+                          headers={"Authorization": "Bearer " + tok}, timeout=12)
+        info = ir.json() or {}
+        sub = str(info.get("sub") or "")
+        if not sub:
+            raise ValueError("no sub")
+    except Exception as e:
+        log.warning("[SOCIAL] google exchange failed: %s", type(e).__name__)
+        flash("فشل الدخول عبر Google، حاول مرة ثانية.", "error")
+        return redirect(url_for("login"))
+    em = str(info.get("email") or "")
+    name = str(info.get("given_name") or em.split("@")[0] or "user")
+    return _sl_login_or_create("google", sub, name, em)
+
+
+@app.route("/auth/telegram")
+def auth_telegram():
+    c = _sl_cfg()
+    if not (c["tg_token"] and c["tg_bot"]):
+        flash("الدخول عبر تلغرام غير مفعّل.", "error")
+        return redirect(url_for("login"))
+    data = {}
+    for k in ("id", "first_name", "last_name", "username", "photo_url", "auth_date"):
+        v = request.args.get(k)
+        if v is not None:
+            data[k] = v
+    h = request.args.get("hash", "")
+    check = "\n".join("%s=%s" % (k, data[k]) for k in sorted(data))
+    calc = _hmac.new(_hashlib.sha256(c["tg_token"].encode()).digest(), check.encode(), _hashlib.sha256).hexdigest()
+    try:
+        fresh = abs(time.time() - int(data.get("auth_date", "0"))) <= 600
+    except ValueError:
+        fresh = False
+    if not (h and _hmac.compare_digest(calc, h) and fresh and data.get("id", "").isdigit()):
+        flash("فشل التحقق من تلغرام، حاول مرة ثانية.", "error")
+        return redirect(url_for("login"))
+    ref = (request.args.get("ref") or "").strip()[:64]
+    if ref:
+        session["oauth_ref"] = ref
+    name = data.get("username") or data.get("first_name") or "tg"
+    return _sl_login_or_create("telegram", data["id"], name, "")
+# ===== END SOCIAL-LOGIN =====
+
+
 def bootstrap_database():
     """تهيئة آمنة وقابلة للتكرار: تنشئ المجلدات والجداول والأعمدة الناقصة."""
     for d in ("static/icons", "static/avatars"):
@@ -13135,6 +13795,24 @@ if os.environ.get("MATARI_AUTOPAY", "1") == "1":
     # تشغيل خلفية النسخ الاحتياطي اليومي
     import threading
     threading.Thread(target=daily_backup_worker, daemon=True).start()
+
+# ── بوت تيليجرام داخل نفس العملية: نفس قاعدة البيانات = مزامنة كاملة مع الموقع ──
+# يعمل فقط إذا ضبطت BOT_TOKEN في متغيرات البيئة (ولإيقافه ضع MATARI_BOT=0)
+if os.environ.get("BOT_TOKEN", "").strip() and os.environ.get("MATARI_BOT", "1") == "1":
+    try:
+        import bot as _matari_bot
+        _matari_bot.DB_PATH = DB_PATH          # نفس مسار القاعدة بالضبط
+        _matari_bot.start_in_background()
+        log.info("تم تشغيل بوت تيليجرام داخل الموقع (قاعدة بيانات مشتركة)")
+    except Exception:
+        log.exception("فشل تشغيل بوت تيليجرام")
+
+# ── استوديو التصميم (ملحق مستقل: لحذفه احذف هذه الكتلة فقط) ──
+try:
+    import designer_ext as _dz
+    _dz.register(app, db, get_setting, set_setting, admin_required, page, esc, is_admin, current_user, audit=audit, log=log)
+except Exception:
+    log.exception("فشل تحميل designer_ext")
 
 if __name__ == "__main__":
     log.info("تشغيل السيرفر المحلي على المنفذ %s", PORT)
