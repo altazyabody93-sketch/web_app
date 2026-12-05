@@ -186,6 +186,12 @@ def db():
             g.db.execute("PRAGMA journal_mode = WAL")
         except sqlite3.OperationalError as e:
             log.warning("WAL غير متاح: %s", e)
+        try:
+            g.db.execute("PRAGMA synchronous = NORMAL")
+            g.db.execute("PRAGMA cache_size = -8000")
+            g.db.execute("PRAGMA temp_store = MEMORY")
+        except Exception:
+            pass
     return g.db
 
 @app.teardown_appcontext
@@ -13095,12 +13101,32 @@ def _safe_next(u):
     return url_for("dashboard")
 
 
+# HOST_FIX_V19
+def _origin_same_host(o):
+    """يقبل Origin لو نفس الهوست، أو نفس الهوست اللي مرّره البروكسي (الاستضافة)."""
+    try:
+        def n(x):
+            x = (x or "").strip().lower()
+            if x.endswith(":443") or x.endswith(":80"):
+                x = x.rsplit(":", 1)[0]
+            return x
+        oh = n(o.split("://", 1)[-1].split("/", 1)[0])
+        ok = {n(request.host), n(request.headers.get("Host", ""))}
+        for k in ("X-Forwarded-Host", "X-Original-Host"):
+            for part in request.headers.get(k, "").split(","):
+                if part.strip():
+                    ok.add(n(part))
+        return bool(oh) and oh in ok
+    except Exception:
+        return False
+
+
 @app.before_request
 def _sec_csrf_origin():
     """أي POST/PUT/DELETE جاي من موقع ثاني (Origin مختلف) يُرفض. الـ API والويبهوك بدون Origin فما تتأثر."""
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         o = request.headers.get("Origin")
-        if o and o.split("://", 1)[-1] != request.host:
+        if o and not _origin_same_host(o):
             log.warning("[SEC] CSRF origin مرفوض: %s -> %s", o[:80], request.path[:80])
             return "forbidden", 403
     return None
@@ -15728,7 +15754,7 @@ CREATE TABLE IF NOT EXISTS chat_reports(msg_id INTEGER NOT NULL, reporter_id INT
 
 def _chat_origin_ok():
     o = request.headers.get("Origin")
-    return (not o) or o.split("://", 1)[-1] == request.host
+    return (not o) or _origin_same_host(o)
 
 
 def _chat_on():
@@ -16772,7 +16798,7 @@ _CHAT_PAGE = """<div class="container" style="max-width:720px;padding:8px 10px 0
   var ME=__ME__, ADMIN=__ADMIN__, OPEN=__WITH__, room='pub', last=0, tmr=null, first=true, view='pub';
   var $=function(i){return document.getElementById(i);};
   function el(t,css,txt){var e=document.createElement(t);if(css)e.style.cssText=css;if(txt!=null)e.textContent=txt;return e;}
-  function post(u,d){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify(d||{})}).then(function(r){return r.json();});}
+  function post(u,d){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify(d||{})}).then(function(r){return r.json().catch(function(){return {ok:false,msg:'رد غير متوقع من الخادم ('+r.status+')'};});});}
   function get(u){return fetch(u,{credentials:'same-origin'}).then(function(r){return r.json();});}
   function say(t,ok){var m=$('chMsg');m.textContent=t||'';m.style.color=ok?'var(--success)':'var(--danger)';if(typeof fit==='function')fit();}
   function fmt(t){try{return new Date(String(t).replace(' ','T')+'Z').toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}catch(e){return '';}}
@@ -17193,6 +17219,115 @@ def chat_ringsvg(key):
 
 
 # ===== END USER-CHAT =====
+
+
+# SPEED_CACHE_V20
+import gzip as _gz, hashlib as _hl
+
+try:
+    with open(os.path.abspath(__file__), "rb") as _bf:
+        BUILD_ID = _hl.md5(_bf.read()).hexdigest()[:10]
+except Exception:
+    BUILD_ID = str(int(time.time()))
+
+_GZ_TYPES = ("text/html", "text/css", "text/plain", "application/json", "application/javascript",
+             "text/javascript", "image/svg+xml", "application/xml", "text/xml")
+_FONT_TAG_RE = re.compile(r'<link\b[^>]*fonts\.googleapis\.com[^>]*>')
+_PRECONNECT = ('<link rel="preconnect" href="https://fonts.googleapis.com">'
+               '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>')
+
+_SW_BOOT = """<script>(function(){if(window.__mtB)return;var B='__B__';window.__mtB=B;
+if('serviceWorker' in navigator){try{navigator.serviceWorker.register('/sw.js?v='+B,{scope:'/'}).catch(function(){});}catch(e){}}
+var last=0,shown=false;
+function dirty(){var f=document.querySelectorAll('input,textarea');for(var i=0;i<f.length;i++){var e=f[i],t=(e.type||'').toLowerCase();if(t==='hidden'||t==='checkbox'||t==='radio'||t==='button'||t==='submit')continue;if(e.value!==e.defaultValue)return true;}return false;}
+function bar(){if(shown||!document.body)return;shown=true;var d=document.createElement('div');d.style.cssText='position:fixed;left:12px;right:12px;bottom:84px;z-index:2147483000;background:#4f46e5;color:#fff;border-radius:14px;padding:12px 16px;font:800 13px Cairo,sans-serif;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,.4);cursor:pointer';d.textContent='يوجد تحديث جديد · اضغط للتحديث';d.onclick=function(){location.reload();};document.body.appendChild(d);}
+function apply(){if(dirty()){bar();return;}var n=Date.now(),t=0;try{t=+sessionStorage.getItem('mtRl')||0;}catch(e){}if(n-t<45000){bar();return;}try{sessionStorage.setItem('mtRl',String(n));}catch(e){}location.reload();}
+function check(force){var n=Date.now();if(!force&&n-last<20000)return;last=n;fetch('/api/build',{cache:'no-store',credentials:'same-origin'}).then(function(r){return r.json();}).then(function(j){if(j&&j.b&&j.b!==B)apply();}).catch(function(){});}
+document.addEventListener('visibilitychange',function(){if(!document.hidden)check(false);});
+window.addEventListener('online',function(){check(true);});
+setInterval(function(){if(!document.hidden)check(false);},60000);
+})();</script>""".replace("__B__", BUILD_ID)
+
+_SW_JS = """var V='mt-__B__';
+self.addEventListener('install',function(e){self.skipWaiting();});
+self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(ks){return Promise.all(ks.filter(function(k){return k.indexOf('mt-')===0&&k!==V;}).map(function(k){return caches.delete(k);}));}).then(function(){return self.clients.claim();}));});
+function isAsset(u){
+  if(u.hostname==='fonts.googleapis.com'||u.hostname==='fonts.gstatic.com')return true;
+  return u.origin===location.origin&&(u.pathname.indexOf('/static/')===0||u.pathname==='/icon.svg');
+}
+function put(c,r,res){try{if(res&&(res.ok||res.type==='opaque'))c.put(r,res.clone());}catch(e){}return res;}
+self.addEventListener('fetch',function(e){
+  var r=e.request;
+  if(r.method!=='GET'||r.mode==='navigate'||r.headers.has('range'))return;
+  var u=new URL(r.url);
+  if(!isAsset(u))return;
+  e.respondWith(caches.open(V).then(function(c){
+    return c.match(r).then(function(hit){
+      if(hit&&u.hostname==='fonts.gstatic.com')return hit;
+      var req=(u.origin===location.origin)?new Request(r,{cache:'no-cache'}):r;
+      var net=fetch(req).then(function(res){return put(c,r,res);});
+      if(hit){e.waitUntil(net.catch(function(){}));return hit;}
+      return net;
+    });
+  }));
+});""".replace("__B__", BUILD_ID)
+
+
+def _speed_after(resp):
+    try:
+        if request.path.startswith("/static/") and resp.status_code in (200, 304):
+            resp.headers["Cache-Control"] = "public, max-age=600, stale-while-revalidate=86400"
+        if resp.status_code != 200 or resp.direct_passthrough or resp.is_streamed:
+            return resp
+        mt = resp.mimetype or ""
+        if mt == "text/html" and "Content-Encoding" not in resp.headers:
+            html = resp.get_data(as_text=True)
+            if "</body>" in html:
+                hi = html.find("</head>")
+                if hi > 0:
+                    head, rest = html[:hi], html[hi:]
+                    if "fonts.googleapis.com" in head:
+                        def _fa(m):
+                            t = m.group(0)
+                            if 'media=' in t or 'rel="stylesheet"' not in t:
+                                return t
+                            return t.replace('rel="stylesheet"', 'rel="stylesheet" media="print" onload="this.media=\'all\'"', 1)
+                        head = _FONT_TAG_RE.sub(_fa, head)
+                        if "rel=\"preconnect\"" not in head and "<head>" in head:
+                            head = head.replace("<head>", "<head>" + _PRECONNECT, 1)
+                    html = head + rest
+                a, b, c = html.rpartition("</body>")
+                html = a + _SW_BOOT + b + c
+                resp.set_data(html)
+        if (mt in _GZ_TYPES and "Content-Encoding" not in resp.headers
+                and "gzip" in request.headers.get("Accept-Encoding", "").lower()):
+            data = resp.get_data()
+            if len(data) >= 700:
+                resp.set_data(_gz.compress(data, 5))
+                resp.headers["Content-Encoding"] = "gzip"
+                resp.headers.add("Vary", "Accept-Encoding")
+    except Exception:
+        log.exception("[SPEED] after_request")
+    return resp
+
+
+# Flask يشغّل after_request بالعكس: نحطها أول القائمة عشان تشتغل آخر وحدة (بعد باقي التعديلات)
+app.after_request_funcs.setdefault(None, []).insert(0, _speed_after)
+
+
+@app.route("/sw.js")
+def speed_sw():
+    r = Response(_SW_JS, mimetype="application/javascript")
+    r.headers["Cache-Control"] = "no-cache"
+    r.headers["Service-Worker-Allowed"] = "/"
+    return r
+
+
+@app.route("/api/build")
+def speed_build():
+    r = jsonify(b=BUILD_ID)
+    r.headers["Cache-Control"] = "no-store"
+    return r
 
 
 if __name__ == "__main__":
