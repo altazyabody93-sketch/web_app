@@ -1501,6 +1501,7 @@ CSS = """
     animation: cart-pulse 0.6s ease-in-out;
 }
 
+@keyframes chSpin{to{transform:rotate(360deg)}}.chRingSpin{animation:chSpin 4s linear infinite}@media(prefers-reduced-motion:reduce){.chRingSpin{animation:none}}
 /* ==== إخفاء خلفية GIF السوداء تلقائياً (تحتاج خلفية غامقة) ==== */
 img[src$=".gif"], img[src$=".GIF"] {
     mix-blend-mode: screen !important;
@@ -3016,15 +3017,90 @@ def logout():
     return redirect(url_for("index"))
 
 
+# LOGIN_LOCK_V14
+_LK_MAX = 5        # عدد المحاولات الغلط
+_LK_WINDOW = 900   # بالثواني (15 دقيقة)
+
+def _lk_ip():
+    import ipaddress
+    xff = request.headers.get("X-Forwarded-For", "")
+    cand = xff.split(",")[0].strip() if xff else ""
+    try:
+        return str(ipaddress.ip_address(cand))
+    except Exception:
+        return request.remote_addr or "0.0.0.0"
+
+def _lk_init():
+    db().execute("CREATE TABLE IF NOT EXISTS login_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT NOT NULL, ts INTEGER NOT NULL)")
+    db().execute("CREATE INDEX IF NOT EXISTS idx_login_attempts_k ON login_attempts(k, ts)")
+
+def _lk_keys(ident, use_ip=True):
+    ident = (ident or "").strip().lower()[:100]
+    ks = []
+    if use_ip:
+        ks.append("ip:" + _lk_ip())
+    if ident:
+        ks.append("u:" + ident)
+    return ks
+
+def _lk_wait(ident, use_ip=True):
+    """الثواني المتبقية للقفل، أو 0 إذا مو مقفول"""
+    try:
+        _lk_init()
+        now = int(time.time())
+        worst = 0
+        for k in _lk_keys(ident, use_ip):
+            rows = db().execute("SELECT ts FROM login_attempts WHERE k=? AND ts>? ORDER BY ts DESC LIMIT ?",
+                                (k, now - _LK_WINDOW, _LK_MAX)).fetchall()
+            if len(rows) >= _LK_MAX:
+                worst = max(worst, rows[_LK_MAX - 1]["ts"] + _LK_WINDOW - now)
+        return max(worst, 0)
+    except Exception as e:
+        log.warning("lock check failed: %s", e)
+        return 0
+
+def _lk_fail(ident, via="web", use_ip=True):
+    try:
+        _lk_init()
+        now = int(time.time())
+        keys = _lk_keys(ident, use_ip)
+        newly_locked = False
+        for k in keys:
+            db().execute("INSERT INTO login_attempts(k,ts) VALUES(?,?)", (k, now))
+            n = db().execute("SELECT COUNT(*) FROM login_attempts WHERE k=? AND ts>?", (k, now - _LK_WINDOW)).fetchone()[0]
+            if n == _LK_MAX:
+                newly_locked = True
+        db().execute("DELETE FROM login_attempts WHERE ts<?", (now - 86400,))
+        db().commit()
+        who = (ident or "").strip()[:60]
+        ip = _lk_ip() if use_ip else "-"
+        audit("login_locked" if newly_locked else "login_fail", "via=%s ip=%s user=%s" % (via, ip, who))
+    except Exception as e:
+        log.warning("lock record failed: %s", e)
+
+def _lk_clear(ident):
+    try:
+        k = "u:" + (ident or "").strip().lower()[:100]
+        db().execute("DELETE FROM login_attempts WHERE k=?", (k,))
+        db().commit()
+    except Exception as e:
+        log.warning("lock clear failed: %s", e)
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
         ident = request.form.get("ident","").strip(); pw = request.form.get("password","")
+        _w = _lk_wait(ident)
+        if _w:
+            flash("محاولات دخول كثيرة. حاول بعد " + str((_w + 59) // 60) + " دقيقة.", "error"); return redirect(url_for("login"))
         u = get_user_by_ident(ident)
         if not u or not check_password_hash(u["password_hash"], pw):
+            _lk_fail(ident, "web")
             flash("بيانات الدخول خاطئة.", "error"); return redirect(url_for("login"))
         if is_banned(u):
             flash("حسابك محظور.", "error"); return redirect(url_for("login"))
+        _lk_clear(ident)
         remember = request.form.get("remember") == "1"
         session.clear()
         session["user_id"] = u["user_id"]
@@ -3032,7 +3108,7 @@ def login():
         session.permanent = True
         if remember:
             session["remember_me"] = True
-        return redirect(request.args.get("next") or url_for("dashboard"))
+        return redirect(_safe_next(request.args.get("next")))
     return page("login")
 
 @app.route("/register", methods=["GET", "POST"])
@@ -3422,7 +3498,10 @@ def support():
         msgs_html = '<div style="text-align:center;padding:40px;color:var(--muted);">لا توجد رسائل بعد. ابدأ المحادثة.</div>'
     
     body = '<div class="container" style="max-width:600px; padding-bottom:20px;">'
+    # SUPPORT_BACK_V19
     body += '<div style="display:flex; align-items:center; gap:12px; padding:14px 16px; background:var(--card); border:1px solid var(--border); border-radius:16px; margin-bottom:16px;">'
+    body += ('<a href="/chat" aria-label="رجوع" title="رجوع" style="width:42px; height:42px; border-radius:50%; flex-shrink:0; display:flex; align-items:center; justify-content:center; background:var(--bg2); border:1px solid var(--border); color:var(--text); text-decoration:none;">'
+             '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a>')
     body += '<div style="width:48px; height:48px; border-radius:50%; overflow:hidden; flex-shrink:0; display:flex; align-items:center; justify-content:center; mix-blend-mode: screen;">' + site_icon("site_logo", 48, '') + '</div>'
     body += '<div style="flex:1;"><div style="font-weight:900; font-size:15px;">الدعم الفني</div>'
     body += '<div style="font-size:11px; color:#10b981; display:flex; align-items:center; gap:4px;">'
@@ -4458,6 +4537,7 @@ def admin_tickets():
             av = '<img src="/static/avatars/' + r["avatar"] + '" style="width:48px; height:48px; border-radius:50%; object-fit:cover;">'
         else:
             av = '<div style="width:48px; height:48px; border-radius:50%; background:var(--gradient); display:flex; align-items:center; justify-content:center; color:#fff; font-weight:900; font-size:18px;">' + (r["username"][0].upper() if r["username"] else "?") + '</div>'
+        av = ring_or(av, r["avatar"], r["username"], 48, r["user_id"])
         
         # عدد الرسائل غير المقروءة من المستخدم
         unread = db().execute("""
@@ -4563,6 +4643,7 @@ def admin_chat(uid):
         av = '<img src="/static/avatars/' + user["avatar"] + '" style="width:56px; height:56px; border-radius:50%; object-fit:cover; border:2px solid var(--primary2);">'
     else:
         av = '<div style="width:56px; height:56px; border-radius:50%; background:var(--gradient); display:flex; align-items:center; justify-content:center; color:#fff; font-weight:900; font-size:22px;">' + (user["username"][0].upper() if user["username"] else "?") + '</div>'
+    av = ring_or(av, user["avatar"], user["username"], 56, user["user_id"])
     
     # عدد الأرقام
     nums_count = db().execute("SELECT COUNT(*) c FROM numbers WHERE buyer_id=?", (uid,)).fetchone()["c"]
@@ -4874,7 +4955,7 @@ def captcha_verify():
             db().commit()
             session.pop("captcha_code", None)
             flash("تم التحقق.", "success")
-            return redirect(request.args.get("next") or url_for("dashboard"))
+            return redirect(_safe_next(request.args.get("next")))
         flash("الكود خاطئ.", "error")
     code = _gen_captcha_code()
     session["captcha_code"] = code
@@ -8365,25 +8446,48 @@ def page(name, active="", **ctx):
             '</a>'
         )
         
+        # PROFILE_CARD_V6
+        _pc_bh, _pc_bimg, _pc_frame, _pc_bgc, _pc_circ = _ring_card_parts2()
+        _pc_pad = _ring_card_pad()
+        if _pc_pad:
+            _pc_bgc = _pc_bgc + "border-radius:14px;"
+        _wf, _wc = _ring_card_wrap()
+        if _wf:
+            _pc_frame = _wf
+            _pc_pad = _wc
+            _pc_bgc = _pc_bgc + "border-radius:10px 10px 0 0;z-index:2;"
+        try:
+            _pc_since = str(u["created_at"] or "")[:10]
+        except Exception:
+            _pc_since = ""
+        _pc_badge = ('<span style="display:inline-flex;align-items:center;gap:4px;background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.4);color:#10b981;font-size:11px;font-weight:800;padding:3px 9px;border-radius:20px"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>الإدارة</span>' if u["is_admin"] else "")
+        _pc_since_html = ('<div style="font-size:11px;color:var(--muted);margin-top:10px;position:relative;z-index:1">عضو منذ ' + esc(_pc_since) + '</div>' if _pc_since else "")
+        _profile_av = ring_or('<div style="width:90px; height:90px; margin:0 auto 14px; background:var(--bg2); border:3px solid var(--primary2); border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:36px; font-weight:900; color:var(--primary2); box-shadow:0 0 25px rgba(99,102,241,0.4); overflow:hidden; position:relative; z-index:1;">'
+            + (('<img src="/static/avatars/' + esc(u["avatar"]) + '" style="width:100%; height:100%; object-fit:cover;">') if u["avatar"] else esc(u["username"][0].upper() if u["username"] else "?"))
+            + '</div>', u["avatar"], u["username"], 90, u["user_id"], "margin:0 auto 14px;position:relative;z-index:1;")
         body = f'''
         <div class="container">
 
-          <!-- البروفايل -->
-          <div style="text-align:center; margin-bottom:20px; padding:20px 16px; background:linear-gradient(145deg, var(--card) 0%, var(--card2) 100%); border-radius:20px; border:1px solid var(--border); position:relative; overflow:hidden;">
-            <div style="position:absolute; top:-40px; right:-40px; width:120px; height:120px; background:radial-gradient(circle, rgba(99,102,241,0.25), transparent 70%); border-radius:50%; pointer-events:none;"></div>
-                        <div style="width:90px; height:90px; margin:0 auto 14px; background:var(--bg2); border:3px solid var(--primary2); border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:36px; font-weight:900; color:var(--primary2); box-shadow:0 0 25px rgba(99,102,241,0.4); overflow:hidden; position:relative; z-index:1;">
-              {f'<img src="/static/avatars/{u["avatar"]}" style="width:100%; height:100%; object-fit:cover;">' if u["avatar"] else (u["username"][0].upper() if u["username"] else "?")}
+          <!-- البروفايل PROFILE_CARD_V6 -->
+          <div style="text-align:center; margin-bottom:20px; background:linear-gradient(160deg, var(--card) 0%, var(--card2) 100%); border-radius:22px; border:1px solid var(--border); position:relative; overflow:hidden; box-shadow:0 10px 30px rgba(0,0,0,0.25);{_pc_pad}">
+            <div style="{_pc_bh} {_pc_bgc} position:relative; overflow:hidden;">{_pc_bimg}{_pc_circ}
             </div>
-                        <div style="display:flex; align-items:center; justify-content:center; gap:10px; margin-bottom:6px; position:relative; z-index:1;">
-              <div style="font-size:20px; font-weight:900;">{u["username"]}</div>
-              <a href="/profile/edit" class="btn btn-sm btn-ghost" style="padding:4px 10px; font-size:11px;">
-                {ico("edit", 12)} تعديل
-              </a>
-            </div>
-                        <div style="display:inline-flex; align-items:center; gap:8px; background:rgba(99,102,241,0.1); border:1px solid rgba(99,102,241,0.3); padding:6px 14px; border-radius:12px; position:relative; z-index:1;">
-              <span style="font-size:11px; color:var(--muted); font-weight:700;">الآيدي:</span>
-              <code style="font-family:monospace; font-size:14px; color:var(--primary2); font-weight:900; letter-spacing:1px; direction:ltr;">{u["custom_id"] or u["user_id"]}</code>
-              <button onclick="copyText('{u["custom_id"] or u["user_id"]}', this)" class="copy-btn-inline" style="padding:4px 8px; font-size:11px;">{ico("copy", 12)}</button>
+            {_pc_frame}
+            <div style="padding:0 16px 20px;">
+              <div style="margin-top:-58px; position:relative; z-index:2;">{_profile_av}</div>
+              <div style="display:flex; align-items:center; justify-content:center; gap:8px; margin-bottom:8px; flex-wrap:wrap; position:relative; z-index:1;">
+                <div style="font-size:22px; font-weight:900; letter-spacing:0.3px;">{u["username"]}</div>
+                {_pc_badge}
+                <a href="/profile/edit" class="btn btn-sm btn-ghost" style="padding:4px 10px; font-size:11px;">
+                  {ico("edit", 12)} تعديل
+                </a>
+              </div>
+              <div style="display:inline-flex; align-items:center; gap:8px; background:rgba(99,102,241,0.1); border:1px solid rgba(99,102,241,0.3); padding:6px 14px; border-radius:12px; position:relative; z-index:1;">
+                <span style="font-size:11px; color:var(--muted); font-weight:700;">الآيدي:</span>
+                <code style="font-family:monospace; font-size:14px; color:var(--primary2); font-weight:900; letter-spacing:1px; direction:ltr;">{u["custom_id"] or u["user_id"]}</code>
+                <button onclick="copyText('{u["custom_id"] or u["user_id"]}', this)" class="copy-btn-inline" style="padding:4px 8px; font-size:11px;">{ico("copy", 12)}</button>
+              </div>
+              {_pc_since_html}
             </div>
           </div>
           
@@ -8664,7 +8768,7 @@ def page(name, active="", **ctx):
         logs = ctx["logs"]
         rows = ""
         for l in logs:
-            rows += f'<tr><td>#{l["id"]}</td><td>{l["username"] or "—"}</td><td><code>{l["action"]}</code></td><td style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{l["details"] or ""}</td><td style="font-size:11px">{l["created_at"]}</td></tr>'
+            rows += f'<tr><td>#{l["id"]}</td><td>{esc(l["username"] or "—")}</td><td><code>{esc(l["action"])}</code></td><td style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{esc(l["details"] or "")}</td><td style="font-size:11px">{l["created_at"]}</td></tr>'
         body = f'''
         <div class="container"><div class="section-title">سجل النشاط <span class="section-sub">({len(logs)})</span></div>
           <a href="/admin" class="btn btn-ghost btn-sm" style="margin-bottom:20px">{ico("arrow-left", 14)} رجوع</a>
@@ -8788,7 +8892,9 @@ def page(name, active="", **ctx):
             {tile("/admin/bulk-delete", "الحذف الجماعي", ico("trash", 24), "var(--danger)")}
             {tile("/admin/stamps", "الختوم", ico("star", 24), "var(--warn)")}
             {tile("/admin/faq", "الرد التلقائي", ico("message", 24), "var(--success)")}
+            {tile("/admin/user-chat", "إدارة الدردشة", ico("users", 24), "var(--primary)")}
             {tile("/admin/bottom-nav", "القائمة السفلية", ico("list", 24), "var(--primary2)")}
+            {tile("/admin/rings", "إطارات البروفايل", ico("star", 24), "var(--warn)")}
           </div>
         </div>'''
         body += _BACKUP_PROGRESS_BLOCK
@@ -10185,9 +10291,9 @@ def profile_edit():
         # الآيدي (للتحويل)
         '<div class="card" style="margin-bottom:20px; text-align:center;">'
         '<form method="POST" action="/profile/upload_avatar" enctype="multipart/form-data">'
-        '<div style="width:110px; height:110px; margin:0 auto 16px; background:var(--bg2); border:3px solid var(--primary2); border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:44px; font-weight:900; color:var(--primary2); overflow:hidden; box-shadow:0 0 20px rgba(99,102,241,0.4);">'
+        + ring_or('<div style="width:110px; height:110px; margin:0 auto 16px; background:var(--bg2); border:3px solid var(--primary2); border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:44px; font-weight:900; color:var(--primary2); overflow:hidden; box-shadow:0 0 20px rgba(99,102,241,0.4);">'
         + (f'<img src="/static/avatars/{u["avatar"]}" style="width:100%; height:100%; object-fit:cover;">' if u["avatar"] else str(u["username"][0].upper())) +
-        '</div>'
+        '</div>', u["avatar"], u["username"], 110, u["user_id"], "margin:0 auto 16px;") +
         '<label class="btn btn-sm" style="cursor:pointer; display:inline-block; margin-bottom:16px;">'
         + ico("upload", 14) + ' تغيير الصورة'
         '<input type="file" name="avatar" accept="image/*" style="display:none;" onchange="this.form.submit()">'
@@ -10200,6 +10306,7 @@ def profile_edit():
         '</div>'
         '<div style="font-size:11px; color:var(--muted); margin-top:8px;">أرسل هذا الآيدي لمن يريد تحويل رصيد لك</div>'
         '</div>'
+        + _ring_picker_html(u) +
         
         # تعديل الاسم
         '<div class="card" style="margin-bottom:20px;">'
@@ -11898,12 +12005,19 @@ SMOOTH_JS = """
     for (var i = 0; i < IDS.length; i++) {
       if (!doc.getElementById(IDS[i]) || !document.getElementById(IDS[i])) return false;
     }
+    /*MTSLIDE*/ var __mtFrom = null;
+    try { var __on = document.querySelector('.bottom-nav'), __oa = __on && __on.querySelector('a.active');
+      if (__on && __oa) { var __nr = __on.getBoundingClientRect(), __ar = __oa.getBoundingClientRect();
+        var __cx = __ar.left + __ar.width / 2;
+        __mtFrom = (getComputedStyle(__on).direction === 'rtl' ? (__nr.right - __cx) : (__cx - __nr.left)) - 28; } } catch (e) {}
     IDS.forEach(function(id){
       var cur = document.getElementById(id);
       cur.innerHTML = doc.getElementById(id).innerHTML;
       runScripts(cur);
     });
     if (doc.title) document.title = doc.title; try { var _lbl = sessionStorage.getItem('mtNavLabel') || ''; sessionStorage.removeItem('mtNavLabel'); if (_lbl && window.mtToast) window.mtToast(_lbl); } catch (err) {}
+    try { var __nn = document.querySelector('.bottom-nav');
+      if (__nn && __mtFrom !== null) { __nn.style.setProperty('--from', __mtFrom + 'px'); __nn.classList.add('mt-slide'); } } catch (e) {}
     history.pushState({spa: true}, '', u.href);
     window.scrollTo(0, 0);
     return true;
@@ -12961,6 +13075,48 @@ def set_lang(code):
     return resp
 
 
+# SEC_HARDEN_V16
+# كوكي الجلسة Secure على Render فقط (على Termux بدون https ما يشتغل الدخول لو فعّلناه)
+if os.environ.get("RENDER") or os.environ.get("MATARI_COOKIE_SECURE") == "1":
+    app.config["SESSION_COOKIE_SECURE"] = True
+if not app.config.get("MAX_CONTENT_LENGTH"):
+    app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
+
+
+def _safe_next(u):
+    """يقبل فقط مسار داخلي مثل /store. يرفض //evil.com وروابط خارجية وjavascript:"""
+    try:
+        u = (u or "").strip()
+        if (u.startswith("/") and not u.startswith("//") and "\\" not in u
+                and not any(ord(ch) < 32 for ch in u) and len(u) < 500):
+            return u
+    except Exception:
+        pass
+    return url_for("dashboard")
+
+
+@app.before_request
+def _sec_csrf_origin():
+    """أي POST/PUT/DELETE جاي من موقع ثاني (Origin مختلف) يُرفض. الـ API والويبهوك بدون Origin فما تتأثر."""
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        o = request.headers.get("Origin")
+        if o and o.split("://", 1)[-1] != request.host:
+            log.warning("[SEC] CSRF origin مرفوض: %s -> %s", o[:80], request.path[:80])
+            return "forbidden", 403
+    return None
+
+
+@app.after_request
+def _sec_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    resp.headers.setdefault("Permissions-Policy", "geolocation=(), payment=()")
+    if request.is_secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https":
+        resp.headers.setdefault("Strict-Transport-Security", "max-age=15552000")
+    return resp
+
+
 @app.after_request
 def _static_cache(resp):
     if request.path.startswith("/static/"):
@@ -13220,8 +13376,11 @@ def bridge_login():
     pw = d.get("password") or ""
     if not tg or not ident or not pw:
         return jsonify({"ok": False, "error": "missing"}), 400
+    if _lk_wait(ident, use_ip=False):
+        return jsonify({"ok": False, "error": "locked"}), 429
     row = db().execute("SELECT * FROM users WHERE username=? OR email=?", (ident, ident.lower())).fetchone()
     if not row or not check_password_hash(row["password_hash"], pw):
+        _lk_fail(ident, "bridge", use_ip=False)
         return jsonify({"ok": False, "error": "bad_credentials"}), 401
     if row["is_banned"]:
         return jsonify({"ok": False, "error": "banned"}), 403
@@ -14265,1136 +14424,678 @@ try:
     'dChbZGF0YS10aGVtZT0ibGlnaHQiXSl7JXN9JyAlICI7Ii5qb2luKGRhcmspCiAgICBpZiAiZXh0cmFfY3NzIiBpbiBjZmc6CiAg'
     'ICAgICAgY3NzICs9IGNmZ1siZXh0cmFfY3NzIl0KICAgIHJldHVybiBjc3MKCgojIE5BVi1TVFlMRVMgLyBUT1AtU1RZTEVTOiDY'
     'o9i02LHYt9ipINiz2YHZhNmK2Kkg2YjYudmE2YjZitipINis2KfZh9iy2KkgKENTUyDYr9in2K7ZhCDYp9mE2LXZhtiv2YjZgiDY'
-    'p9mE2YXYrti12LUg2KjZitmGINi52YTYp9mF2KrZitmGKQpOQVZfU1RZTEVTID0gWygnd2F2ZScsICfZhdmI2KwnLCAnLmJvdHRv'
-    'bS1uYXZ7bGVmdDoxMnB4O3JpZ2h0OjEycHg7Ym90dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFyZWEtaW5zZXQtYm90dG9tKSk7'
-    'aGVpZ2h0OjY2cHg7cGFkZGluZzowO2JvcmRlci1yYWRpdXM6MjZweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFj'
-    'a2dyb3VuZDp2YXIoLS1jYXJkKTtib3gtc2hhZG93OjAgMTBweCAzMHB4IHJnYmEoMCwwLDAsLjQpO292ZXJmbG93OmhpZGRlbn0u'
-    'Ym90dG9tLW5hdiBhe2hlaWdodDo1MnB4O2JvcmRlci1yYWRpdXM6MjBweH0uYm90dG9tLW5hdjo6YmVmb3Jle2NvbnRlbnQ6IiI7'
-    'cG9zaXRpb246YWJzb2x1dGU7d2lkdGg6MjUlO2luc2V0LWlubGluZS1zdGFydDowO3otaW5kZXg6MDtib3gtc2l6aW5nOmJvcmRl'
-    'ci1ib3g7Ym9yZGVyOjAgc29saWQgdHJhbnNwYXJlbnQ7Ym9yZGVyLWlubGluZS13aWR0aDo2cHg7YmFja2dyb3VuZC1jbGlwOnBh'
-    'ZGRpbmctYm94O3RyYW5zaXRpb246aW5zZXQtaW5saW5lLXN0YXJ0IC41cyBjdWJpYy1iZXppZXIoLjY4LC0uNTUsLjI3LDEuNTUp'
-    'O3RvcDo3cHg7Ym90dG9tOjdweDtib3JkZXItcmFkaXVzOjIwcHg7YmFja2dyb3VuZDp2YXIoLS1ncmFkaWVudCx2YXIoLS1wcmlt'
-    'YXJ5KSk7YW5pbWF0aW9uOmR6d29iIDIuNHMgZWFzZS1pbi1vdXQgaW5maW5pdGV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxk'
-    'KDEpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6MCV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFj'
-    'dGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6MjUlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUp'
-    'OjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OjUwJX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKTo6YmVm'
-    'b3Jle2luc2V0LWlubGluZS1zdGFydDo3NSV9LmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjF9LmJvdHRv'
-    'bS1uYXYgYS5hY3RpdmV7Y29sb3I6I2ZmZn0uYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7dHJhbnNmb3JtOm5vbmU7ZmlsdGVyOm5v'
-    'bmU7YW5pbWF0aW9uOmR6Ym9iIDEuNnMgZWFzZS1pbi1vdXQgaW5maW5pdGV9QGtleWZyYW1lcyBkendvYnswJSwxMDAle2JvcmRl'
-    'ci1yYWRpdXM6MjBweCAyOHB4IDIwcHggMjhweH01MCV7Ym9yZGVyLXJhZGl1czoyOHB4IDIwcHggMjhweCAyMHB4fX1Aa2V5ZnJh'
-    'bWVzIGR6Ym9iezAlLDEwMCV7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoMCl9NTAle3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0zcHgpfX1i'
-    'b2R5e3BhZGRpbmctYm90dG9tOjEwNHB4fUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6'
-    'YWZ0ZXIsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6'
-    'YWZ0ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3Bs'
+    'p9mE2YXYrti12LUg2KjZitmGINi52YTYp9mF2KrZitmGKQpOQVZfU1RZTEVTID0gWygnbnZfcGlsbCcsICfZg9io2LPZiNmE2Kkn'
+    'LCAnLmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjE7bWluLXdpZHRoOjA7Zm9udC13ZWlnaHQ6NzAwO2Zv'
+    'bnQtc2l6ZTptaW4oMTAuNXB4LDIuN3Z3KTtiYWNrZ3JvdW5kOnRyYW5zcGFyZW50Oy13ZWJraXQtdGFwLWhpZ2hsaWdodC1jb2xv'
+    'cjp0cmFuc3BhcmVudH0uYm90dG9tLW5hdiBhIHNwYW57ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJs'
+    'ZSAhaW1wb3J0YW50O29wYWNpdHk6MSAhaW1wb3J0YW50O3doaXRlLXNwYWNlOm5vd3JhcDtsaW5lLWhlaWdodDoxLjJ9LmJvdHRv'
+    'bS1uYXYgYSBzdmd7ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29wYWNpdHk6'
+    'MSAhaW1wb3J0YW50fS5ib3R0b20tbmF2IGEuYWN0aXZlIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fS5ib3R0b20tbmF2'
+    'e2xlZnQ6MTJweDtyaWdodDoxMnB4O2JvdHRvbTpjYWxjKDEwcHggKyBlbnYoc2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdo'
+    'dDo2NnB4O3BhZGRpbmc6MCA2cHg7Z2FwOjRweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7Ym9yZGVyLXJhZGl1czoy'
+    'NnB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRvdzowIDEwcHggMjhweCByZ2JhKDAsMCwwLC4zNSk7b3ZlcmZsb3c6'
+    'aGlkZGVufS5ib3R0b20tbmF2IGF7aGVpZ2h0OjUycHg7Ym9yZGVyLXJhZGl1czoyMHB4ICFpbXBvcnRhbnQ7Y29sb3I6dmFyKC0t'
+    'bXV0ZWQpfS5ib3R0b20tbmF2IGEuYWN0aXZle2JhY2tncm91bmQ6dmFyKC0tZ3JhZGllbnQsdmFyKC0tcHJpbWFyeSkpICFpbXBv'
+    'cnRhbnQ7Y29sb3I6I2ZmZjtib3gtc2hhZG93OjAgNnB4IDE2cHggcmdiYSg5OSwxMDIsMjQxLC40KX0uYm90dG9tLW5hdiBhLmFj'
+    'dGl2ZSBzdmd7dHJhbnNmb3JtOm5vbmUgIWltcG9ydGFudDtmaWx0ZXI6bm9uZX1ib2R5e3BhZGRpbmctYm90dG9tOjEwNHB4fScp'
+    'LCAoJ252X3RvcGxpbmUnLCAn2K7YtyDYudmE2YjZiicsICcuYm90dG9tLW5hdiBhe3Bvc2l0aW9uOnJlbGF0aXZlO3otaW5kZXg6'
+    'MTttaW4td2lkdGg6MDtmb250LXdlaWdodDo3MDA7Zm9udC1zaXplOm1pbigxMC41cHgsMi43dncpO2JhY2tncm91bmQ6dHJhbnNw'
+    'YXJlbnQ7LXdlYmtpdC10YXAtaGlnaGxpZ2h0LWNvbG9yOnRyYW5zcGFyZW50fS5ib3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJs'
+    'b2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3Bh'
+    'Y2U6bm93cmFwO2xpbmUtaGVpZ2h0OjEuMn0uYm90dG9tLW5hdiBhIHN2Z3tkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJp'
+    'bGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnR9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne2FuaW1h'
+    'dGlvbjpub25lICFpbXBvcnRhbnR9LmJvdHRvbS1uYXZ7aGVpZ2h0OjY0cHg7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3JkZXIt'
+    'dG9wOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpfS5ib3R0b20tbmF2IGF7Ym9yZGVyLXJhZGl1czowICFpbXBvcnRhbnQ7Y29sb3I6'
+    'dmFyKC0tbXV0ZWQpfS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKTtib3gtc2hhZG93Omluc2V0IDAg'
+    'M3B4IDAgdmFyKC0tcHJpbWFyeTIpfS5ib3R0b20tbmF2IGEuYWN0aXZlOjpiZWZvcmV7Y29udGVudDoiIjtwb3NpdGlvbjphYnNv'
+    'bHV0ZTtsZWZ0OjA7cmlnaHQ6MDt0b3A6MDtib3R0b206MDt6LWluZGV4Oi0xO3BvaW50ZXItZXZlbnRzOm5vbmU7YmFja2dyb3Vu'
+    'ZDpsaW5lYXItZ3JhZGllbnQoMTgwZGVnLHZhcigtLXByaW1hcnkpLHRyYW5zcGFyZW50IDg1JSk7b3BhY2l0eTouMjJ9LmJvdHRv'
+    'bS1uYXYgYS5hY3RpdmUgc3Zne3RyYW5zZm9ybTpub25lICFpbXBvcnRhbnQ7ZmlsdGVyOmRyb3Atc2hhZG93KDAgMCA2cHggdmFy'
+    'KC0tcHJpbWFyeSkpfScpLCAoJ252X2xpZnQnLCAn2LfZgdmIJywgJy5ib3R0b20tbmF2IGF7cG9zaXRpb246cmVsYXRpdmU7ei1p'
+    'bmRleDoxO21pbi13aWR0aDowO2ZvbnQtd2VpZ2h0OjcwMDtmb250LXNpemU6bWluKDEwLjVweCwyLjd2dyk7YmFja2dyb3VuZDp0'
+    'cmFuc3BhcmVudDstd2Via2l0LXRhcC1oaWdobGlnaHQtY29sb3I6dHJhbnNwYXJlbnR9LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3Bs'
     'YXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudDt3aGl0'
-    'ZS1zcGFjZTpub3dyYXB9JyksICgnbGlxdWlkJywgJ9iz2KfYptmEJywgJy5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4'
-    'O2JvdHRvbTpjYWxjKDEwcHggKyBlbnYoc2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdodDo2NnB4O3BhZGRpbmc6MDtib3Jk'
-    'ZXItcmFkaXVzOjI2cHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNo'
-    'YWRvdzowIDEwcHggMzBweCByZ2JhKDAsMCwwLC40KTtvdmVyZmxvdzpoaWRkZW59LmJvdHRvbS1uYXYgYXtoZWlnaHQ6NTJweDti'
-    'b3JkZXItcmFkaXVzOjIwcHh9LmJvdHRvbS1uYXY6OmJlZm9yZXtjb250ZW50OiIiO3Bvc2l0aW9uOmFic29sdXRlO3dpZHRoOjI1'
-    'JTtpbnNldC1pbmxpbmUtc3RhcnQ6MDt6LWluZGV4OjA7Ym94LXNpemluZzpib3JkZXItYm94O2JvcmRlcjowIHNvbGlkIHRyYW5z'
-    'cGFyZW50O2JvcmRlci1pbmxpbmUtd2lkdGg6NnB4O2JhY2tncm91bmQtY2xpcDpwYWRkaW5nLWJveDt0cmFuc2l0aW9uOmluc2V0'
-    'LWlubGluZS1zdGFydCAuNXMgY3ViaWMtYmV6aWVyKC42OCwtLjU1LC4yNywxLjU1KTt0b3A6NXB4O2JvdHRvbTo1cHg7YmFja2dy'
-    'b3VuZDpyYWRpYWwtZ3JhZGllbnQoY2lyY2xlIGNsb3Nlc3Qtc2lkZSx2YXIoLS1wcmltYXJ5KSAwIDk1JSx0cmFuc3BhcmVudCAx'
-    'MDAlKTthbmltYXRpb246ZHpsaXEgMnMgZWFzZS1pbi1vdXQgaW5maW5pdGV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEp'
-    'LmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6MCV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2'
-    'ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6MjUlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpOjpi'
-    'ZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OjUwJX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKTo6YmVmb3Jl'
-    'e2luc2V0LWlubGluZS1zdGFydDo3NSV9LmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjF9LmJvdHRvbS1u'
-    'YXYgYS5hY3RpdmV7Y29sb3I6I2ZmZn0uYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7dHJhbnNmb3JtOm5vbmU7ZmlsdGVyOm5vbmV9'
-    'QGtleWZyYW1lcyBkemxpcXswJSwxMDAle3RyYW5zZm9ybTpzY2FsZSgxKX01MCV7dHJhbnNmb3JtOnNjYWxlKDEuMTQpfX1ib2R5'
-    'e3BhZGRpbmctYm90dG9tOjEwNHB4fUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0'
-    'ZXIsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0'
-    'ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3BsYXk6'
-    'YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudDt3aGl0ZS1z'
-    'cGFjZTpub3dyYXB9JyksICgncmlwcGxlJywgJ9iq2YXZiNmR2KwnLCAnLmJvdHRvbS1uYXZ7bGVmdDoxMnB4O3JpZ2h0OjEycHg7'
-    'Ym90dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFyZWEtaW5zZXQtYm90dG9tKSk7aGVpZ2h0OjY2cHg7cGFkZGluZzowO2JvcmRl'
-    'ci1yYWRpdXM6MjZweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3gtc2hh'
-    'ZG93OjAgMTBweCAzMHB4IHJnYmEoMCwwLDAsLjQpO292ZXJmbG93OmhpZGRlbn0uYm90dG9tLW5hdiBhe2hlaWdodDo1MnB4O2Jv'
-    'cmRlci1yYWRpdXM6MjBweH0uYm90dG9tLW5hdiBhLmFjdGl2ZXtjb2xvcjp2YXIoLS1wcmltYXJ5Mil9LmJvdHRvbS1uYXYgYS5h'
-    'Y3RpdmU6OmJlZm9yZSwuYm90dG9tLW5hdiBhLmFjdGl2ZTo6YWZ0ZXJ7Y29udGVudDoiIjtwb3NpdGlvbjphYnNvbHV0ZTtsZWZ0'
-    'OjUwJTt0b3A6NTAlO3dpZHRoOjQwcHg7aGVpZ2h0OjQwcHg7bWFyZ2luOi0yMHB4IDAgMCAtMjBweDtib3JkZXItcmFkaXVzOjUw'
-    'JTtib3JkZXI6MnB4IHNvbGlkIHZhcigtLXByaW1hcnkyKTt6LWluZGV4Oi0xO2FuaW1hdGlvbjpkenJpcCAxLjhzIGVhc2Utb3V0'
-    'IGluZmluaXRlfS5ib3R0b20tbmF2IGEuYWN0aXZlOjphZnRlcnthbmltYXRpb24tZGVsYXk6LjlzfUBrZXlmcmFtZXMgZHpyaXB7'
-    'MCV7dHJhbnNmb3JtOnNjYWxlKC41KTtvcGFjaXR5Oi45fTEwMCV7dHJhbnNmb3JtOnNjYWxlKDEuOSk7b3BhY2l0eTowfX1ib2R5'
-    'e3BhZGRpbmctYm90dG9tOjEwNHB4fUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0'
-    'ZXIsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0'
-    'ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3BsYXk6'
-    'YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudDt3aGl0ZS1z'
-    'cGFjZTpub3dyYXB9JyksICgnbmVvbnNjYW4nLCAn2YbZitmI2YYnLCAnLmJvdHRvbS1uYXZ7aGVpZ2h0OjY0cHg7cGFkZGluZzow'
-    'O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyLXRvcDoxcHggc29saWQgdmFyKC0tYm9yZGVyKTtvdmVyZmxvdzpoaWRkZW59'
-    'LmJvdHRvbS1uYXY6OmJlZm9yZXtjb250ZW50OiIiO3Bvc2l0aW9uOmFic29sdXRlO3dpZHRoOjI1JTtpbnNldC1pbmxpbmUtc3Rh'
-    'cnQ6MDt6LWluZGV4OjA7Ym94LXNpemluZzpib3JkZXItYm94O2JvcmRlcjowIHNvbGlkIHRyYW5zcGFyZW50O2JvcmRlci1pbmxp'
-    'bmUtd2lkdGg6NnB4O2JhY2tncm91bmQtY2xpcDpwYWRkaW5nLWJveDt0cmFuc2l0aW9uOmluc2V0LWlubGluZS1zdGFydCAuNXMg'
-    'Y3ViaWMtYmV6aWVyKC42OCwtLjU1LC4yNywxLjU1KTt0b3A6MDtoZWlnaHQ6M3B4O2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50'
-    'KDkwZGVnLHRyYW5zcGFyZW50LHZhcigtLXByaW1hcnkyKSx0cmFuc3BhcmVudCk7Ym94LXNoYWRvdzowIDAgMTRweCB2YXIoLS1w'
-    'cmltYXJ5KSwwIDhweCAyNHB4IHZhcigtLXByaW1hcnkpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKS5hY3RpdmUpOjpi'
-    'ZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OjAlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpOjpiZWZvcmV7'
-    'aW5zZXQtaW5saW5lLXN0YXJ0OjI1JX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKTo6YmVmb3Jle2luc2V0'
-    'LWlubGluZS1zdGFydDo1MCV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxp'
-    'bmUtc3RhcnQ6NzUlfS5ib3R0b20tbmF2IGF7cG9zaXRpb246cmVsYXRpdmU7ei1pbmRleDoxfS5ib3R0b20tbmF2IGF7Ym9yZGVy'
-    'LXJhZGl1czowfS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKTtiYWNrZ3JvdW5kOmxpbmVhci1ncmFk'
-    'aWVudCgxODBkZWcscmdiYSg5OSwxMDIsMjQxLC4yMiksdHJhbnNwYXJlbnQpO2FuaW1hdGlvbjpkenB1bCAycyBlYXNlLWluLW91'
-    'dCBpbmZpbml0ZX1Aa2V5ZnJhbWVzIGR6cHVsezAlLDEwMCV7b3BhY2l0eToxfTUwJXtvcGFjaXR5Oi42fX1AbWVkaWEgKHByZWZl'
-    'cnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsubmF2LC5uYXY6OmFmdGVyLC5ib3R0b20tbmF2LC5ib3R0b20tbmF2OjpiZWZvcmUs'
-    'LmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmFmdGVyLC5ib3R0b20tbmF2IGEgc3Zne2FuaW1hdGlvbjpub25l'
-    'ICFpbXBvcnRhbnR9fS5ib3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxl'
-    'ICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwfScpLCAoJ2JvdW5jZScsICfZgtmB2LIn'
-    'LCAnLmJvdHRvbS1uYXZ7bGVmdDoxMnB4O3JpZ2h0OjEycHg7Ym90dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFyZWEtaW5zZXQt'
-    'Ym90dG9tKSk7aGVpZ2h0OjY2cHg7cGFkZGluZzowO2JvcmRlci1yYWRpdXM6MjZweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJv'
-    'cmRlcik7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3gtc2hhZG93OjAgMTBweCAzMHB4IHJnYmEoMCwwLDAsLjQpO292ZXJmbG93'
-    'OmhpZGRlbn0uYm90dG9tLW5hdiBhe2hlaWdodDo1MnB4O2JvcmRlci1yYWRpdXM6MjBweH0uYm90dG9tLW5hdjo6YmVmb3Jle2Nv'
-    'bnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1dGU7d2lkdGg6MjUlO2luc2V0LWlubGluZS1zdGFydDowO3otaW5kZXg6MDtib3gtc2l6'
-    'aW5nOmJvcmRlci1ib3g7Ym9yZGVyOjAgc29saWQgdHJhbnNwYXJlbnQ7Ym9yZGVyLWlubGluZS13aWR0aDo2cHg7YmFja2dyb3Vu'
-    'ZC1jbGlwOnBhZGRpbmctYm94O3RyYW5zaXRpb246aW5zZXQtaW5saW5lLXN0YXJ0IC41cyBjdWJpYy1iZXppZXIoLjY4LC0uNTUs'
-    'LjI3LDEuNTUpO3RvcDphdXRvO2JvdHRvbTo1cHg7aGVpZ2h0OjhweDtiYWNrZ3JvdW5kOnJhZGlhbC1ncmFkaWVudChjaXJjbGUg'
-    'Y2xvc2VzdC1zaWRlLHZhcigtLXByaW1hcnkyKSAwIDkwJSx0cmFuc3BhcmVudCAxMDAlKX0uYm90dG9tLW5hdjpoYXMoYTpudGgt'
-    'Y2hpbGQoMSkuYWN0aXZlKTo6YmVmb3Jle2luc2V0LWlubGluZS1zdGFydDowJX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQo'
-    'MikuYWN0aXZlKTo6YmVmb3Jle2luc2V0LWlubGluZS1zdGFydDoyNSV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpLmFj'
-    'dGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6NTAlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUp'
-    'OjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0Ojc1JX0uYm90dG9tLW5hdiBhe3Bvc2l0aW9uOnJlbGF0aXZlO3otaW5kZXg6MX0u'
-    'Ym90dG9tLW5hdiBhLmFjdGl2ZXtjb2xvcjp2YXIoLS1wcmltYXJ5Mil9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne3RyYW5zZm9y'
-    'bTpub25lO2ZpbHRlcjpub25lO2FuaW1hdGlvbjpkemp1bXAgMXMgZWFzZS1pbi1vdXQgaW5maW5pdGV9QGtleWZyYW1lcyBkemp1'
-    'bXB7MCUsMTAwJXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgwKX0zMCV7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTlweCl9NjAle3RyYW5z'
-    'Zm9ybTp0cmFuc2xhdGVZKDApIHNjYWxlWSguOSl9fWJvZHl7cGFkZGluZy1ib3R0b206MTA0cHh9QG1lZGlhIChwcmVmZXJzLXJl'
-    'ZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwubmF2OjphZnRlciwuYm90dG9tLW5hdiwuYm90dG9tLW5hdjo6YmVmb3JlLC5ib3R0'
-    'b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwuYm90dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1w'
-    'b3J0YW50fX0uYm90dG9tLW5hdiBhIHNwYW57ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1w'
-    'b3J0YW50O29wYWNpdHk6MSAhaW1wb3J0YW50O3doaXRlLXNwYWNlOm5vd3JhcH0nKSwgKCdvcmJpdCcsICfZhdiv2KfYsScsICcu'
-    'Ym90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6MTJweDtib3R0b206Y2FsYygxMHB4ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0'
-    'b20pKTtoZWlnaHQ6NjZweDtwYWRkaW5nOjA7Ym9yZGVyLXJhZGl1czoyNnB4O2JvcmRlcjoxcHggc29saWQgdmFyKC0tYm9yZGVy'
-    'KTtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpO2JveC1zaGFkb3c6MCAxMHB4IDMwcHggcmdiYSgwLDAsMCwuNCk7b3ZlcmZsb3c6aGlk'
-    'ZGVufS5ib3R0b20tbmF2IGF7aGVpZ2h0OjUycHg7Ym9yZGVyLXJhZGl1czoyMHB4fS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9y'
-    'OnZhcigtLXByaW1hcnkyKX0uYm90dG9tLW5hdiBhLmFjdGl2ZTo6YmVmb3JlLC5ib3R0b20tbmF2IGEuYWN0aXZlOjphZnRlcntj'
-    'b250ZW50OiIiO3Bvc2l0aW9uOmFic29sdXRlO2xlZnQ6NTAlO3RvcDo1MCU7Ym9yZGVyLXJhZGl1czo1MCU7ei1pbmRleDotMX0u'
-    'Ym90dG9tLW5hdiBhLmFjdGl2ZTo6YmVmb3Jle3dpZHRoOjQ0cHg7aGVpZ2h0OjQ0cHg7bWFyZ2luOi0yMnB4IDAgMCAtMjJweDti'
-    'b3JkZXI6MnB4IGRhc2hlZCB2YXIoLS1wcmltYXJ5Mik7YW5pbWF0aW9uOmR6c3BpbiA2cyBsaW5lYXIgaW5maW5pdGV9LmJvdHRv'
-    'bS1uYXYgYS5hY3RpdmU6OmFmdGVye3dpZHRoOjU0cHg7aGVpZ2h0OjU0cHg7bWFyZ2luOi0yN3B4IDAgMCAtMjdweDtib3JkZXI6'
-    'MnB4IHNvbGlkIHRyYW5zcGFyZW50O2JvcmRlci10b3AtY29sb3I6dmFyKC0tcHJpbWFyeSk7YW5pbWF0aW9uOmR6c3BpbiAxLjZz'
-    'IGxpbmVhciBpbmZpbml0ZX1Aa2V5ZnJhbWVzIGR6c3Bpbnt0b3t0cmFuc2Zvcm06cm90YXRlKDM2MGRlZyl9fWJvZHl7cGFkZGlu'
-    'Zy1ib3R0b206MTA0cHh9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwubmF2OjphZnRlciwuYm90'
-    'dG9tLW5hdiwuYm90dG9tLW5hdjo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwuYm90'
-    'dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0uYm90dG9tLW5hdiBhIHNwYW57ZGlzcGxheTpibG9jayAh'
-    'aW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29wYWNpdHk6MSAhaW1wb3J0YW50O3doaXRlLXNwYWNlOm5v'
-    'd3JhcH0nKSwgKCdidWJibGUnLCAn2YHZgtin2LnYqScsICcuYm90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6MTJweDtib3R0b206'
-    'Y2FsYygxMHB4ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pKTtoZWlnaHQ6NjZweDtwYWRkaW5nOjA7Ym9yZGVyLXJhZGl1'
-    'czoyNnB4O2JvcmRlcjoxcHggc29saWQgdmFyKC0tYm9yZGVyKTtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpO2JveC1zaGFkb3c6MCAx'
-    'MHB4IDMwcHggcmdiYSgwLDAsMCwuNCk7b3ZlcmZsb3c6aGlkZGVufS5ib3R0b20tbmF2IGF7aGVpZ2h0OjUycHg7Ym9yZGVyLXJh'
-    'ZGl1czoyMHB4fS5ib3R0b20tbmF2e2JhY2tncm91bmQ6cmdiYSgxMjAsMTIwLDE2MCwuMTgpOy13ZWJraXQtYmFja2Ryb3AtZmls'
-    'dGVyOmJsdXIoMjBweCk7YmFja2Ryb3AtZmlsdGVyOmJsdXIoMjBweCk7Ym9yZGVyLWNvbG9yOnJnYmEoMjU1LDI1NSwyNTUsLjE4'
-    'KX0uYm90dG9tLW5hdjo6YmVmb3Jle2NvbnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1dGU7d2lkdGg6MjUlO2luc2V0LWlubGluZS1z'
-    'dGFydDowO3otaW5kZXg6MDtib3gtc2l6aW5nOmJvcmRlci1ib3g7Ym9yZGVyOjAgc29saWQgdHJhbnNwYXJlbnQ7Ym9yZGVyLWlu'
-    'bGluZS13aWR0aDo2cHg7YmFja2dyb3VuZC1jbGlwOnBhZGRpbmctYm94O3RyYW5zaXRpb246aW5zZXQtaW5saW5lLXN0YXJ0IC41'
-    'cyBjdWJpYy1iZXppZXIoLjY4LC0uNTUsLjI3LDEuNTUpO3RvcDo2cHg7Ym90dG9tOjZweDtib3JkZXItcmFkaXVzOjIycHg7YmFj'
-    'a2dyb3VuZDpsaW5lYXItZ3JhZGllbnQoMTYwZGVnLHJnYmEoMTI5LDE0MCwyNDgsLjYpLHJnYmEoNiwxODIsMjEyLC4yOCkpO2Fu'
-    'aW1hdGlvbjpkemZsb2F0IDNzIGVhc2UtaW4tb3V0IGluZmluaXRlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKS5hY3Rp'
-    'dmUpOjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OjAlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpOjpi'
-    'ZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OjI1JX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKTo6YmVmb3Jl'
-    'e2luc2V0LWlubGluZS1zdGFydDo1MCV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpLmFjdGl2ZSk6OmJlZm9yZXtpbnNl'
-    'dC1pbmxpbmUtc3RhcnQ6NzUlfS5ib3R0b20tbmF2IGF7cG9zaXRpb246cmVsYXRpdmU7ei1pbmRleDoxfS5ib3R0b20tbmF2IGEu'
-    'YWN0aXZle2NvbG9yOiNmZmZ9QGtleWZyYW1lcyBkemZsb2F0ezAlLDEwMCV7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoMCl9NTAle3Ry'
-    'YW5zZm9ybTp0cmFuc2xhdGVZKC0zcHgpfX1ib2R5e3BhZGRpbmctYm90dG9tOjEwNHB4fUBtZWRpYSAocHJlZmVycy1yZWR1Y2Vk'
-    'LW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5h'
-    'diBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFu'
-    'dH19LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFu'
-    'dDtvcGFjaXR5OjEgIWltcG9ydGFudDt3aGl0ZS1zcGFjZTpub3dyYXB9JyksICgncmFpbmJvdycsICfZgtmI2LMnLCAnLmJvdHRv'
-    'bS1uYXZ7bGVmdDoxMnB4O3JpZ2h0OjEycHg7Ym90dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFyZWEtaW5zZXQtYm90dG9tKSk7'
-    'aGVpZ2h0OjY2cHg7cGFkZGluZzowO2JvcmRlci1yYWRpdXM6MjZweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFj'
-    'a2dyb3VuZDp2YXIoLS1jYXJkKTtib3gtc2hhZG93OjAgMTBweCAzMHB4IHJnYmEoMCwwLDAsLjQpO292ZXJmbG93OmhpZGRlbn0u'
-    'Ym90dG9tLW5hdiBhe2hlaWdodDo1MnB4O2JvcmRlci1yYWRpdXM6MjBweH0uYm90dG9tLW5hdntib3JkZXI6MnB4IHNvbGlkIHRy'
-    'YW5zcGFyZW50O2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50KHZhcigtLWNhcmQpLHZhcigtLWNhcmQpKSBwYWRkaW5nLWJveCxs'
-    'aW5lYXItZ3JhZGllbnQoOTBkZWcsIzYzNjZmMSwjMDZiNmQ0LCMxMGI5ODEsI2Y1OWUwYiwjZWY0NDQ0LCM2MzY2ZjEpIGJvcmRl'
-    'ci1ib3g7YmFja2dyb3VuZC1zaXplOjEwMCUgMTAwJSwzMDAlIDEwMCU7YW5pbWF0aW9uOmR6Ym9yZCA0cyBsaW5lYXIgaW5maW5p'
-    'dGV9LmJvdHRvbS1uYXY6OmJlZm9yZXtjb250ZW50OiIiO3Bvc2l0aW9uOmFic29sdXRlO3dpZHRoOjI1JTtpbnNldC1pbmxpbmUt'
-    'c3RhcnQ6MDt6LWluZGV4OjA7Ym94LXNpemluZzpib3JkZXItYm94O2JvcmRlcjowIHNvbGlkIHRyYW5zcGFyZW50O2JvcmRlci1p'
-    'bmxpbmUtd2lkdGg6NnB4O2JhY2tncm91bmQtY2xpcDpwYWRkaW5nLWJveDt0cmFuc2l0aW9uOmluc2V0LWlubGluZS1zdGFydCAu'
-    'NXMgY3ViaWMtYmV6aWVyKC42OCwtLjU1LC4yNywxLjU1KTt0b3A6YXV0bztib3R0b206NHB4O2hlaWdodDo0cHg7Ym9yZGVyLXJh'
-    'ZGl1czo0cHg7YmFja2dyb3VuZDp2YXIoLS1wcmltYXJ5Mil9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSk6'
-    'OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6MCV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSk6OmJlZm9y'
-    'ZXtpbnNldC1pbmxpbmUtc3RhcnQ6MjUlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpOjpiZWZvcmV7aW5z'
-    'ZXQtaW5saW5lLXN0YXJ0OjUwJX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKTo6YmVmb3Jle2luc2V0LWlu'
-    'bGluZS1zdGFydDo3NSV9LmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjF9LmJvdHRvbS1uYXYgYS5hY3Rp'
-    'dmV7Y29sb3I6dmFyKC0tcHJpbWFyeTIpfUBrZXlmcmFtZXMgZHpib3Jke3Rve2JhY2tncm91bmQtcG9zaXRpb246MCAwLDMwMCUg'
-    'MH19Ym9keXtwYWRkaW5nLWJvdHRvbToxMDRweH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsubmF2LC5u'
-    'YXY6OmFmdGVyLC5ib3R0b20tbmF2LC5ib3R0b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2'
-    'IGE6OmFmdGVyLC5ib3R0b20tbmF2IGEgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fS5ib3R0b20tbmF2IGEgc3Bhbntk'
-    'aXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnQ7'
-    'd2hpdGUtc3BhY2U6bm93cmFwfScpLCAoJ2plbGx5JywgJ9mH2YTYp9mFJywgJy5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDox'
-    'MnB4O2JvdHRvbTpjYWxjKDEwcHggKyBlbnYoc2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdodDo2NnB4O3BhZGRpbmc6MDti'
-    'b3JkZXItcmFkaXVzOjI2cHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94'
-    'LXNoYWRvdzowIDEwcHggMzBweCByZ2JhKDAsMCwwLC40KTtvdmVyZmxvdzpoaWRkZW59LmJvdHRvbS1uYXYgYXtoZWlnaHQ6NTJw'
-    'eDtib3JkZXItcmFkaXVzOjIwcHh9LmJvdHRvbS1uYXY6OmJlZm9yZXtjb250ZW50OiIiO3Bvc2l0aW9uOmFic29sdXRlO3dpZHRo'
-    'OjI1JTtpbnNldC1pbmxpbmUtc3RhcnQ6MDt6LWluZGV4OjA7Ym94LXNpemluZzpib3JkZXItYm94O2JvcmRlcjowIHNvbGlkIHRy'
-    'YW5zcGFyZW50O2JvcmRlci1pbmxpbmUtd2lkdGg6NnB4O2JhY2tncm91bmQtY2xpcDpwYWRkaW5nLWJveDt0cmFuc2l0aW9uOmlu'
-    'c2V0LWlubGluZS1zdGFydCAuNXMgY3ViaWMtYmV6aWVyKC42OCwtLjU1LC4yNywxLjU1KTt0b3A6N3B4O2JvdHRvbTo3cHg7Ym9y'
-    'ZGVyLXJhZGl1czoyMnB4O2JhY2tncm91bmQ6dmFyKC0tZ3JhZGllbnQsdmFyKC0tcHJpbWFyeSkpO3RyYW5zaXRpb246aW5zZXQt'
-    'aW5saW5lLXN0YXJ0IC42cyBjdWJpYy1iZXppZXIoLjM0LDEuOCwuNSwxKX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMSku'
-    'YWN0aXZlKTo6YmVmb3Jle2luc2V0LWlubGluZS1zdGFydDowJX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMikuYWN0aXZl'
-    'KTo6YmVmb3Jle2luc2V0LWlubGluZS1zdGFydDoyNSV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpLmFjdGl2ZSk6OmJl'
-    'Zm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6NTAlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpOjpiZWZvcmV7'
-    'aW5zZXQtaW5saW5lLXN0YXJ0Ojc1JX0uYm90dG9tLW5hdiBhe3Bvc2l0aW9uOnJlbGF0aXZlO3otaW5kZXg6MX0uYm90dG9tLW5h'
-    'diBhLmFjdGl2ZXtjb2xvcjojZmZmfS5ib3R0b20tbmF2IGEuYWN0aXZlIHN2Z3t0cmFuc2Zvcm06bm9uZTtmaWx0ZXI6bm9uZTth'
-    'bmltYXRpb246ZHpqZWwgMS4ycyBlYXNlIGJvdGh9QGtleWZyYW1lcyBkemplbHswJXt0cmFuc2Zvcm06c2NhbGUoMSl9MzAle3Ry'
-    'YW5zZm9ybTpzY2FsZSgxLjMsLjc1KX01MCV7dHJhbnNmb3JtOnNjYWxlKC44NSwxLjI1KX03MCV7dHJhbnNmb3JtOnNjYWxlKDEu'
-    'MSwuOTUpfTEwMCV7dHJhbnNmb3JtOnNjYWxlKDEpfX1ib2R5e3BhZGRpbmctYm90dG9tOjEwNHB4fUBtZWRpYSAocHJlZmVycy1y'
-    'ZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90'
-    'dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWlt'
-    'cG9ydGFudH19LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWlt'
-    'cG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudDt3aGl0ZS1zcGFjZTpub3dyYXB9JyksICgnYXVyb3JhbmF2JywgJ9i02YHZgics'
-    'ICcuYm90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6MTJweDtib3R0b206Y2FsYygxMHB4ICsgZW52KHNhZmUtYXJlYS1pbnNldC1i'
-    'b3R0b20pKTtoZWlnaHQ6NjZweDtwYWRkaW5nOjA7Ym9yZGVyLXJhZGl1czoyNnB4O2JvcmRlcjoxcHggc29saWQgdmFyKC0tYm9y'
-    'ZGVyKTtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpO2JveC1zaGFkb3c6MCAxMHB4IDMwcHggcmdiYSgwLDAsMCwuNCk7b3ZlcmZsb3c6'
-    'aGlkZGVufS5ib3R0b20tbmF2IGF7aGVpZ2h0OjUycHg7Ym9yZGVyLXJhZGl1czoyMHB4fS5ib3R0b20tbmF2e2JhY2tncm91bmQ6'
-    'bGluZWFyLWdyYWRpZW50KDEyMGRlZyxyZ2JhKDk5LDEwMiwyNDEsLjM1KSxyZ2JhKDYsMTgyLDIxMiwuMykscmdiYSgyMzYsNzIs'
-    'MTUzLC4zKSxyZ2JhKDk5LDEwMiwyNDEsLjM1KSksdmFyKC0tY2FyZCk7YmFja2dyb3VuZC1zaXplOjMwMCUgMzAwJTthbmltYXRp'
-    'b246ZHphdXIgOHMgZWFzZSBpbmZpbml0ZX0uYm90dG9tLW5hdjo6YmVmb3Jle2NvbnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1dGU7'
-    'd2lkdGg6MjUlO2luc2V0LWlubGluZS1zdGFydDowO3otaW5kZXg6MDtib3gtc2l6aW5nOmJvcmRlci1ib3g7Ym9yZGVyOjAgc29s'
-    'aWQgdHJhbnNwYXJlbnQ7Ym9yZGVyLWlubGluZS13aWR0aDo2cHg7YmFja2dyb3VuZC1jbGlwOnBhZGRpbmctYm94O3RyYW5zaXRp'
-    'b246aW5zZXQtaW5saW5lLXN0YXJ0IC41cyBjdWJpYy1iZXppZXIoLjY4LC0uNTUsLjI3LDEuNTUpO3RvcDphdXRvO2JvdHRvbTow'
-    'O2hlaWdodDozcHg7YmFja2dyb3VuZDp2YXIoLS1wcmltYXJ5Mik7Ym94LXNoYWRvdzowIDAgMTJweCB2YXIoLS1wcmltYXJ5Mil9'
-    'LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6MCV9LmJvdHRv'
-    'bS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6MjUlfS5ib3R0b20tbmF2'
-    'OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpOjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OjUwJX0uYm90dG9tLW5hdjpoYXMo'
-    'YTpudGgtY2hpbGQoNCkuYWN0aXZlKTo6YmVmb3Jle2luc2V0LWlubGluZS1zdGFydDo3NSV9LmJvdHRvbS1uYXYgYXtwb3NpdGlv'
-    'bjpyZWxhdGl2ZTt6LWluZGV4OjF9LmJvdHRvbS1uYXYgYS5hY3RpdmV7Y29sb3I6dmFyKC0tcHJpbWFyeTIpfUBrZXlmcmFtZXMg'
-    'ZHphdXJ7MCV7YmFja2dyb3VuZC1wb3NpdGlvbjowIDUwJX01MCV7YmFja2dyb3VuZC1wb3NpdGlvbjoxMDAlIDUwJX0xMDAle2Jh'
-    'Y2tncm91bmQtcG9zaXRpb246MCA1MCV9fWJvZHl7cGFkZGluZy1ib3R0b206MTA0cHh9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQt'
-    'bW90aW9uOnJlZHVjZSl7Lm5hdiwubmF2OjphZnRlciwuYm90dG9tLW5hdiwuYm90dG9tLW5hdjo6YmVmb3JlLC5ib3R0b20tbmF2'
-    'IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwuYm90dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50'
-    'fX0uYm90dG9tLW5hdiBhIHNwYW57ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50'
-    'O29wYWNpdHk6MSAhaW1wb3J0YW50O3doaXRlLXNwYWNlOm5vd3JhcH0nKSwgKCd4Y2Fwc3VsZScsICfZg9io2LPZiNmE2Kkg2YXZ'
-    'hdiq2K/YqScsICcuYm90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6MTJweDtib3R0b206Y2FsYygxMHB4ICsgZW52KHNhZmUtYXJl'
-    'YS1pbnNldC1ib3R0b20pKTtoZWlnaHQ6NjZweDtwYWRkaW5nOjA7Ym9yZGVyLXJhZGl1czoyNnB4O2JvcmRlcjoxcHggc29saWQg'
-    'dmFyKC0tYm9yZGVyKTtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpO2JveC1zaGFkb3c6MCAxMHB4IDMwcHggcmdiYSgwLDAsMCwuNCk7'
-    'b3ZlcmZsb3c6aGlkZGVufS5ib3R0b20tbmF2IGF7aGVpZ2h0OjUycHg7Ym9yZGVyLXJhZGl1czoyMHB4fS5ib3R0b20tbmF2e3Bh'
-    'ZGRpbmc6MCA2cHg7Z2FwOjRweH0uYm90dG9tLW5hdiBhe2ZsZXg6MTt0cmFuc2l0aW9uOmZsZXggLjQ1cyBjdWJpYy1iZXppZXIo'
-    'LjQsMCwuMiwxKX0uYm90dG9tLW5hdiBhLmFjdGl2ZXtmbGV4OjIuMztmbGV4LWRpcmVjdGlvbjpyb3c7Z2FwOjZweDtoZWlnaHQ6'
-    'NTBweDtiYWNrZ3JvdW5kOnZhcigtLWdyYWRpZW50LHZhcigtLXByaW1hcnkpKTtjb2xvcjojZmZmO2JvcmRlci1yYWRpdXM6MjJw'
-    'eDtib3gtc2hhZG93OjAgNnB4IDE4cHggcmdiYSg5OSwxMDIsMjQxLC40NSl9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne3RyYW5z'
-    'Zm9ybTpub25lO2ZpbHRlcjpub25lfS5ib3R0b20tbmF2IGEuYWN0aXZlIHNwYW57Zm9udC1zaXplOjEycHh9Ym9keXtwYWRkaW5n'
-    'LWJvdHRvbToxMDRweH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsubmF2LC5uYXY6OmFmdGVyLC5uYXYg'
-    'LmJyYW5kOjpiZWZvcmUsLm5hdiAuYnJhbmQtdGV4dCwuYm90dG9tLW5hdiwuYm90dG9tLW5hdjo6YmVmb3JlLC5ib3R0b20tbmF2'
-    'OjphZnRlciwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5pbWF0'
-    'aW9uOm5vbmUgIWltcG9ydGFudH19LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5'
-    'OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudDt3aGl0ZS1zcGFjZTpub3dyYXB9JyksICgneHNwb3QnLCAn'
-    '2YPYtNin2YEnLCAnLmJvdHRvbS1uYXZ7bGVmdDoxMnB4O3JpZ2h0OjEycHg7Ym90dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFy'
-    'ZWEtaW5zZXQtYm90dG9tKSk7aGVpZ2h0OjY2cHg7cGFkZGluZzowO2JvcmRlci1yYWRpdXM6MjZweDtib3JkZXI6MXB4IHNvbGlk'
-    'IHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3gtc2hhZG93OjAgMTBweCAzMHB4IHJnYmEoMCwwLDAsLjQp'
-    'O292ZXJmbG93OmhpZGRlbn0uYm90dG9tLW5hdiBhe2hlaWdodDo1MnB4O2JvcmRlci1yYWRpdXM6MjBweH0uYm90dG9tLW5hdjo6'
-    'YmVmb3Jle2NvbnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1dGU7d2lkdGg6Y2FsYygyNSUgLSAxMnB4KTtpbnNldC1pbmxpbmUtc3Rh'
-    'cnQ6NnB4O3otaW5kZXg6MDt0cmFuc2l0aW9uOmluc2V0LWlubGluZS1zdGFydCAuNXMgY3ViaWMtYmV6aWVyKC42OCwtLjU1LC4y'
-    'NywxLjU1KTt0b3A6MDtib3R0b206MDtib3JkZXItcmFkaXVzOjA7YmFja2dyb3VuZDpsaW5lYXItZ3JhZGllbnQodmFyKC0tcHJp'
-    'bWFyeTIpLHZhcigtLXByaW1hcnkyKSkgY2VudGVyIHRvcC82MCUgM3B4IG5vLXJlcGVhdCxyYWRpYWwtZ3JhZGllbnQoZWxsaXBz'
-    'ZSBhdCA1MCUgMCxyZ2JhKDk5LDEwMiwyNDEsLjU1KSx0cmFuc3BhcmVudCA3MiUpO2FuaW1hdGlvbjp4ZmxpY2sgMi4ycyBlYXNl'
-    'LWluLW91dCBpbmZpbml0ZX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMSkuYWN0aXZlKTo6YmVmb3Jle2luc2V0LWlubGlu'
-    'ZS1zdGFydDpjYWxjKDAlICsgNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMikuYWN0aXZlKTo6YmVmb3Jle2luc2V0'
-    'LWlubGluZS1zdGFydDpjYWxjKDI1JSArIDZweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpLmFjdGl2ZSk6OmJlZm9y'
-    'ZXtpbnNldC1pbmxpbmUtc3RhcnQ6Y2FsYyg1MCUgKyA2cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUp'
-    'OjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OmNhbGMoNzUlICsgNnB4KX0uYm90dG9tLW5hdiBhe3Bvc2l0aW9uOnJlbGF0aXZl'
-    'O3otaW5kZXg6MX0uYm90dG9tLW5hdiBhLmFjdGl2ZXtjb2xvcjp2YXIoLS1wcmltYXJ5Mil9LmJvdHRvbS1uYXYgYS5hY3RpdmUg'
-    'c3Zne3RyYW5zZm9ybTpub25lO2ZpbHRlcjpkcm9wLXNoYWRvdygwIDAgNnB4IHZhcigtLXByaW1hcnkpKX1Aa2V5ZnJhbWVzIHhm'
-    'bGlja3swJSwxMDAle29wYWNpdHk6MX01MCV7b3BhY2l0eTouNjV9fWJvZHl7cGFkZGluZy1ib3R0b206MTA0cHh9QG1lZGlhIChw'
-    'cmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwubmF2OjphZnRlciwubmF2IC5icmFuZDo6YmVmb3JlLC5uYXYgLmJy'
-    'YW5kLXRleHQsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYgYTo6'
-    'YmVmb3JlLC5ib3R0b20tbmF2IGE6OmFmdGVyLC5ib3R0b20tbmF2IGEgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fS5i'
-    'b3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3Bh'
-    'Y2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwfScpLCAoJ3hkb3QnLCAn2YbZgti32Kkg2YXYqtmI2YfYrNipJywg'
-    'Jy5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4O2JvdHRvbTpjYWxjKDEwcHggKyBlbnYoc2FmZS1hcmVhLWluc2V0LWJv'
-    'dHRvbSkpO2hlaWdodDo3MnB4O3BhZGRpbmc6MDtib3JkZXItcmFkaXVzOjI4cHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3Jk'
-    'ZXIpO2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRvdzowIDEwcHggMzBweCByZ2JhKDAsMCwwLC40KTtvdmVyZmxvdzpo'
-    'aWRkZW59LmJvdHRvbS1uYXYgYXtoZWlnaHQ6NTZweDthbGlnbi1zZWxmOmZsZXgtc3RhcnQ7bWFyZ2luLXRvcDo0cHg7Ym9yZGVy'
-    'LXJhZGl1czoxOHB4fS5ib3R0b20tbmF2OjpiZWZvcmV7Y29udGVudDoiIjtwb3NpdGlvbjphYnNvbHV0ZTt3aWR0aDpjYWxjKDI1'
-    'JSAtIDEycHgpO2luc2V0LWlubGluZS1zdGFydDo2cHg7ei1pbmRleDowO3RyYW5zaXRpb246aW5zZXQtaW5saW5lLXN0YXJ0IC41'
-    'cyBjdWJpYy1iZXppZXIoLjY4LC0uNTUsLjI3LDEuNTUpO3RvcDphdXRvO2JvdHRvbTozcHg7aGVpZ2h0OjhweDtiYWNrZ3JvdW5k'
-    'OnJhZGlhbC1ncmFkaWVudChjaXJjbGUgY2xvc2VzdC1zaWRlLHZhcigtLXByaW1hcnkyKSAwIDg1JSx0cmFuc3BhcmVudCA5MCUp'
-    'IGNlbnRlci84cHggOHB4IG5vLXJlcGVhdDtmaWx0ZXI6ZHJvcC1zaGFkb3coMCAwIDZweCB2YXIoLS1wcmltYXJ5MikpO2FuaW1h'
-    'dGlvbjp4ZG90cCAxLjZzIGVhc2UtaW4tb3V0IGluZmluaXRlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKS5hY3RpdmUp'
-    'OjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OmNhbGMoMCUgKyA2cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5h'
-    'Y3RpdmUpOjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OmNhbGMoMjUlICsgNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hp'
-    'bGQoMykuYWN0aXZlKTo6YmVmb3Jle2luc2V0LWlubGluZS1zdGFydDpjYWxjKDUwJSArIDZweCl9LmJvdHRvbS1uYXY6aGFzKGE6'
-    'bnRoLWNoaWxkKDQpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6Y2FsYyg3NSUgKyA2cHgpfS5ib3R0b20tbmF2'
-    'IGF7cG9zaXRpb246cmVsYXRpdmU7ei1pbmRleDoxfS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKX0u'
-    'Ym90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJweCk7ZmlsdGVyOmRyb3Atc2hhZG93KDAgMCA2'
-    'cHggdmFyKC0tcHJpbWFyeSkpfUBrZXlmcmFtZXMgeGRvdHB7MCUsMTAwJXt0cmFuc2Zvcm06c2NhbGUoMSl9NTAle3RyYW5zZm9y'
-    'bTpzY2FsZSgxLjUpfX1ib2R5e3BhZGRpbmctYm90dG9tOjExMnB4fUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1'
-    'Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLm5hdiAuYnJhbmQ6OmJlZm9yZSwubmF2IC5icmFuZC10ZXh0LC5ib3R0b20tbmF2LC5ib3R0'
-    'b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1uYXY6OmFmdGVyLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRl'
-    'ciwuYm90dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0uYm90dG9tLW5hdiBhIHNwYW57ZGlzcGxheTpi'
-    'bG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29wYWNpdHk6MSAhaW1wb3J0YW50O3doaXRlLXNw'
-    'YWNlOm5vd3JhcH0nKSwgKCd4ZmlsbCcsICfZhdmF2KrZhNimJywgJy5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4O2Jv'
-    'dHRvbTpjYWxjKDEwcHggKyBlbnYoc2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdodDo2NnB4O3BhZGRpbmc6MDtib3JkZXIt'
-    'cmFkaXVzOjI2cHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRv'
-    'dzowIDEwcHggMzBweCByZ2JhKDAsMCwwLC40KTtvdmVyZmxvdzpoaWRkZW59LmJvdHRvbS1uYXYgYXtoZWlnaHQ6NTJweDtib3Jk'
-    'ZXItcmFkaXVzOjIwcHh9LmJvdHRvbS1uYXZ7Ym9yZGVyOjA7YmFja2dyb3VuZDp2YXIoLS1ncmFkaWVudCx2YXIoLS1wcmltYXJ5'
-    'KSk7Ym94LXNoYWRvdzowIDEycHggMzBweCByZ2JhKDk5LDEwMiwyNDEsLjUpfS5ib3R0b20tbmF2IGF7Y29sb3I6cmdiYSgyNTUs'
-    'MjU1LDI1NSwuNzgpfS5ib3R0b20tbmF2OjpiZWZvcmV7Y29udGVudDoiIjtwb3NpdGlvbjphYnNvbHV0ZTt3aWR0aDpjYWxjKDI1'
-    'JSAtIDEycHgpO2luc2V0LWlubGluZS1zdGFydDo2cHg7ei1pbmRleDowO3RyYW5zaXRpb246aW5zZXQtaW5saW5lLXN0YXJ0IC41'
-    'cyBjdWJpYy1iZXppZXIoLjY4LC0uNTUsLjI3LDEuNTUpO3RvcDo3cHg7Ym90dG9tOjdweDtib3JkZXItcmFkaXVzOjIwcHg7YmFj'
-    'a2dyb3VuZDojZmZmO2JveC1zaGFkb3c6MCA2cHggMTZweCByZ2JhKDAsMCwwLC4yNSl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNo'
-    'aWxkKDEpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6Y2FsYygwJSArIDZweCl9LmJvdHRvbS1uYXY6aGFzKGE6'
-    'bnRoLWNoaWxkKDIpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6Y2FsYygyNSUgKyA2cHgpfS5ib3R0b20tbmF2'
-    'OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpOjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OmNhbGMoNTAlICsgNnB4KX0uYm90'
-    'dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKTo6YmVmb3Jle2luc2V0LWlubGluZS1zdGFydDpjYWxjKDc1JSArIDZw'
-    'eCl9LmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjF9LmJvdHRvbS1uYXYgYS5hY3RpdmV7Y29sb3I6dmFy'
-    'KC0tcHJpbWFyeSl9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne3RyYW5zZm9ybTpub25lO2ZpbHRlcjpub25lfWJvZHl7cGFkZGlu'
-    'Zy1ib3R0b206MTA0cHh9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwubmF2OjphZnRlciwubmF2'
-    'IC5icmFuZDo6YmVmb3JlLC5uYXYgLmJyYW5kLXRleHQsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5h'
-    'djo6YWZ0ZXIsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmFmdGVyLC5ib3R0b20tbmF2IGEgc3Zne2FuaW1h'
-    'dGlvbjpub25lICFpbXBvcnRhbnR9fS5ib3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0'
-    'eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwfScpLCAoJ3huZW9uYm94'
-    'JywgJ9il2LfYp9ixINmG2YrZiNmGJywgJy5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4O2JvdHRvbTpjYWxjKDEwcHgg'
-    'KyBlbnYoc2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdodDo2NnB4O3BhZGRpbmc6MDtib3JkZXItcmFkaXVzOjI2cHg7Ym9y'
-    'ZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRvdzowIDEwcHggMzBweCBy'
-    'Z2JhKDAsMCwwLC40KTtvdmVyZmxvdzpoaWRkZW59LmJvdHRvbS1uYXYgYXtoZWlnaHQ6NTJweDtib3JkZXItcmFkaXVzOjIwcHh9'
-    'LmJvdHRvbS1uYXY6OmJlZm9yZXtjb250ZW50OiIiO3Bvc2l0aW9uOmFic29sdXRlO3dpZHRoOmNhbGMoMjUlIC0gMTJweCk7aW5z'
-    'ZXQtaW5saW5lLXN0YXJ0OjZweDt6LWluZGV4OjA7dHJhbnNpdGlvbjppbnNldC1pbmxpbmUtc3RhcnQgLjVzIGN1YmljLWJlemll'
-    'ciguNjgsLS41NSwuMjcsMS41NSk7dG9wOjZweDtib3R0b206NnB4O2JvcmRlci1yYWRpdXM6MThweDtib3gtc2hhZG93Omluc2V0'
-    'IDAgMCAwIDJweCB2YXIoLS1wcmltYXJ5MiksMCAwIDE2cHggdmFyKC0tcHJpbWFyeSk7YW5pbWF0aW9uOnhodWUgNHMgbGluZWFy'
-    'IGluZmluaXRlfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKS5hY3RpdmUpOjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0'
-    'OmNhbGMoMCUgKyA2cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpOjpiZWZvcmV7aW5zZXQtaW5saW5l'
-    'LXN0YXJ0OmNhbGMoMjUlICsgNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKTo6YmVmb3Jle2luc2V0'
-    'LWlubGluZS1zdGFydDpjYWxjKDUwJSArIDZweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpLmFjdGl2ZSk6OmJlZm9y'
-    'ZXtpbnNldC1pbmxpbmUtc3RhcnQ6Y2FsYyg3NSUgKyA2cHgpfS5ib3R0b20tbmF2IGF7cG9zaXRpb246cmVsYXRpdmU7ei1pbmRl'
-    'eDoxfS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKX0uYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7dHJh'
-    'bnNmb3JtOm5vbmU7ZmlsdGVyOmRyb3Atc2hhZG93KDAgMCA2cHggdmFyKC0tcHJpbWFyeSkpfUBrZXlmcmFtZXMgeGh1ZXt0b3tm'
-    'aWx0ZXI6aHVlLXJvdGF0ZSgzNjBkZWcpfX1ib2R5e3BhZGRpbmctYm90dG9tOjEwNHB4fUBtZWRpYSAocHJlZmVycy1yZWR1Y2Vk'
-    'LW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLm5hdiAuYnJhbmQ6OmJlZm9yZSwubmF2IC5icmFuZC10ZXh0LC5ib3R0'
-    'b20tbmF2LC5ib3R0b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1uYXY6OmFmdGVyLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9t'
-    'LW5hdiBhOjphZnRlciwuYm90dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0uYm90dG9tLW5hdiBhIHNw'
-    'YW57ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29wYWNpdHk6MSAhaW1wb3J0'
-    'YW50O3doaXRlLXNwYWNlOm5vd3JhcH0nKSwgKCd4dGFiJywgJ9iq2KjZiNmK2Kgg2YXZhNmB2YjZgScsICcuYm90dG9tLW5hdnto'
-    'ZWlnaHQ6NjRweDtwYWRkaW5nOjAgNnB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyLXRvcDoxcHggc29saWQgdmFyKC0t'
-    'Ym9yZGVyKTtib3JkZXItcmFkaXVzOjIycHggMjJweCAwIDA7Ym94LXNoYWRvdzowIC04cHggMjRweCByZ2JhKDAsMCwwLC4zNSl9'
-    'LmJvdHRvbS1uYXYgYXtib3JkZXItcmFkaXVzOjB9LmJvdHRvbS1uYXY6OmJlZm9yZXtjb250ZW50OiIiO3Bvc2l0aW9uOmFic29s'
-    'dXRlO3dpZHRoOmNhbGMoMjUlIC0gMTJweCk7aW5zZXQtaW5saW5lLXN0YXJ0OjZweDt6LWluZGV4OjA7dHJhbnNpdGlvbjppbnNl'
-    'dC1pbmxpbmUtc3RhcnQgLjVzIGN1YmljLWJlemllciguNjgsLS41NSwuMjcsMS41NSk7dG9wOi0xMHB4O2JvdHRvbTowO2JvcmRl'
-    'ci1yYWRpdXM6MThweCAxOHB4IDAgMDtiYWNrZ3JvdW5kOnZhcigtLWdyYWRpZW50LHZhcigtLXByaW1hcnkpKTtib3gtc2hhZG93'
-    'OjAgLTZweCAxOHB4IHJnYmEoOTksMTAyLDI0MSwuNDUpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKS5hY3RpdmUpOjpi'
-    'ZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OmNhbGMoMCUgKyA2cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3Rp'
-    'dmUpOjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0YXJ0OmNhbGMoMjUlICsgNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQo'
-    'MykuYWN0aXZlKTo6YmVmb3Jle2luc2V0LWlubGluZS1zdGFydDpjYWxjKDUwJSArIDZweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRo'
-    'LWNoaWxkKDQpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6Y2FsYyg3NSUgKyA2cHgpfS5ib3R0b20tbmF2IGF7'
-    'cG9zaXRpb246cmVsYXRpdmU7ei1pbmRleDoxfS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOiNmZmZ9LmJvdHRvbS1uYXYgYS5h'
-    'Y3RpdmUgc3Zne3RyYW5zZm9ybTpub25lO2ZpbHRlcjpub25lfUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Up'
-    'ey5uYXYsLm5hdjo6YWZ0ZXIsLm5hdiAuYnJhbmQ6OmJlZm9yZSwubmF2IC5icmFuZC10ZXh0LC5ib3R0b20tbmF2LC5ib3R0b20t'
-    'bmF2OjpiZWZvcmUsLmJvdHRvbS1uYXY6OmFmdGVyLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwu'
-    'Ym90dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0uYm90dG9tLW5hdiBhIHNwYW57ZGlzcGxheTpibG9j'
-    'ayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29wYWNpdHk6MSAhaW1wb3J0YW50O3doaXRlLXNwYWNl'
-    'Om5vd3JhcH0nKSwgKCd4Z2xhc3MnLCAn2LLYrNin2Kwg2YXZhtiy2YTZgicsICcuYm90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6'
-    'MTJweDtib3R0b206Y2FsYygxMHB4ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pKTtoZWlnaHQ6NjZweDtwYWRkaW5nOjA7'
-    'Ym9yZGVyLXJhZGl1czoyNnB4O2JvcmRlcjoxcHggc29saWQgdmFyKC0tYm9yZGVyKTtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpO2Jv'
-    'eC1zaGFkb3c6MCAxMHB4IDMwcHggcmdiYSgwLDAsMCwuNCk7b3ZlcmZsb3c6aGlkZGVufS5ib3R0b20tbmF2IGF7aGVpZ2h0OjUy'
-    'cHg7Ym9yZGVyLXJhZGl1czoyMHB4fS5ib3R0b20tbmF2e2JhY2tncm91bmQ6cmdiYSgxMjAsMTIwLDE2MCwuMik7LXdlYmtpdC1i'
-    'YWNrZHJvcC1maWx0ZXI6Ymx1cigyMHB4KTtiYWNrZHJvcC1maWx0ZXI6Ymx1cigyMHB4KTtib3JkZXItY29sb3I6cmdiYSgyNTUs'
-    'MjU1LDI1NSwuMil9LmJvdHRvbS1uYXY6OmJlZm9yZXtjb250ZW50OiIiO3Bvc2l0aW9uOmFic29sdXRlO3dpZHRoOmNhbGMoMjUl'
-    'IC0gMTJweCk7aW5zZXQtaW5saW5lLXN0YXJ0OjZweDt6LWluZGV4OjA7dHJhbnNpdGlvbjppbnNldC1pbmxpbmUtc3RhcnQgLjVz'
-    'IGN1YmljLWJlemllciguNjgsLS41NSwuMjcsMS41NSk7dG9wOjZweDtib3R0b206NnB4O2JvcmRlci1yYWRpdXM6MjJweDtiYWNr'
-    'Z3JvdW5kOmxpbmVhci1ncmFkaWVudCgxNjBkZWcscmdiYSgyNTUsMjU1LDI1NSwuMzQpLHJnYmEoMjU1LDI1NSwyNTUsLjA2KSk7'
-    'Ym9yZGVyOjFweCBzb2xpZCByZ2JhKDI1NSwyNTUsMjU1LC40KTtib3gtc2hhZG93Omluc2V0IDAgMXB4IDAgcmdiYSgyNTUsMjU1'
-    'LDI1NSwuNSksMCA4cHggMjBweCByZ2JhKDAsMCwwLC4zKTthbmltYXRpb246eGxlbnMgM3MgZWFzZS1pbi1vdXQgaW5maW5pdGV9'
-    'LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6Y2FsYygwJSAr'
-    'IDZweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSk6OmJlZm9yZXtpbnNldC1pbmxpbmUtc3RhcnQ6Y2Fs'
-    'YygyNSUgKyA2cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpOjpiZWZvcmV7aW5zZXQtaW5saW5lLXN0'
-    'YXJ0OmNhbGMoNTAlICsgNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKTo6YmVmb3Jle2luc2V0LWlu'
-    'bGluZS1zdGFydDpjYWxjKDc1JSArIDZweCl9LmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjF9LmJvdHRv'
-    'bS1uYXYgYS5hY3RpdmV7Y29sb3I6dmFyKC0tcHJpbWFyeTIpfS5ib3R0b20tbmF2IGEuYWN0aXZlIHN2Z3t0cmFuc2Zvcm06bm9u'
-    'ZTtmaWx0ZXI6bm9uZX1Aa2V5ZnJhbWVzIHhsZW5zezAlLDEwMCV7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoMCl9NTAle3RyYW5zZm9y'
-    'bTp0cmFuc2xhdGVZKC0ycHgpfX1ib2R5e3BhZGRpbmctYm90dG9tOjEwNHB4fUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlv'
-    'bjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLm5hdiAuYnJhbmQ6OmJlZm9yZSwubmF2IC5icmFuZC10ZXh0LC5ib3R0b20tbmF2'
-    'LC5ib3R0b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1uYXY6OmFmdGVyLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBh'
-    'OjphZnRlciwuYm90dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0uYm90dG9tLW5hdiBhIHNwYW57ZGlz'
-    'cGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29wYWNpdHk6MSAhaW1wb3J0YW50O3do'
-    'aXRlLXNwYWNlOm5vd3JhcH0nKSwgKCd4Y29tZXQnLCAn2YXYsNmG2KgnLCAnLmJvdHRvbS1uYXZ7aGVpZ2h0OjY0cHg7b3ZlcmZs'
-    'b3c6aGlkZGVuO2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyLXRvcDoxcHggc29saWQgdmFyKC0tYm9yZGVyKX0uYm90dG9t'
-    'LW5hdjo6YWZ0ZXJ7Y29udGVudDoiIjtwb3NpdGlvbjphYnNvbHV0ZTt0b3A6MDtsZWZ0Oi0zNSU7d2lkdGg6MzUlO2hlaWdodDoy'
-    'cHg7YmFja2dyb3VuZDpsaW5lYXItZ3JhZGllbnQoOTBkZWcsdHJhbnNwYXJlbnQsdmFyKC0tcHJpbWFyeTIpLCNmZmYpO2FuaW1h'
-    'dGlvbjp4Y29tIDIuNnMgbGluZWFyIGluZmluaXRlfUBrZXlmcmFtZXMgeGNvbXt0b3tsZWZ0OjEwMCV9fS5ib3R0b20tbmF2IGF7'
-    'Ym9yZGVyLXJhZGl1czowfS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKTtiYWNrZ3JvdW5kOmxpbmVh'
-    'ci1ncmFkaWVudCgxODBkZWcscmdiYSg5OSwxMDIsMjQxLC4yMiksdHJhbnNwYXJlbnQpfS5ib3R0b20tbmF2IGEuYWN0aXZlIHN2'
-    'Z3t0cmFuc2Zvcm06bm9uZTtmaWx0ZXI6ZHJvcC1zaGFkb3coMCAwIDZweCB2YXIoLS1wcmltYXJ5KSl9LmJvdHRvbS1uYXYgYS5h'
-    'Y3RpdmUgc3Bhbntmb250LXdlaWdodDo5MDB9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwubmF2'
-    'OjphZnRlciwubmF2IC5icmFuZDo6YmVmb3JlLC5uYXYgLmJyYW5kLXRleHQsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9y'
-    'ZSwuYm90dG9tLW5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmFmdGVyLC5ib3R0b20tbmF2'
-    'IGEgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fS5ib3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRh'
-    'bnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwfScp'
-    'LCAoJ3hoYWxvJywgJ9mH2KfZhNipJywgJy5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4O2JvdHRvbTpjYWxjKDEwcHgg'
-    'KyBlbnYoc2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdodDo2NnB4O3BhZGRpbmc6MDtib3JkZXItcmFkaXVzOjI2cHg7Ym9y'
-    'ZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRvdzowIDEwcHggMzBweCBy'
-    'Z2JhKDAsMCwwLC40KTtvdmVyZmxvdzpoaWRkZW59LmJvdHRvbS1uYXYgYXtoZWlnaHQ6NTJweDtib3JkZXItcmFkaXVzOjIwcHh9'
-    'LmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjF9LmJvdHRvbS1uYXYgYS5hY3RpdmV7Y29sb3I6dmFyKC0t'
-    'cHJpbWFyeTIpfS5ib3R0b20tbmF2IGEuYWN0aXZlOjpiZWZvcmV7Y29udGVudDoiIjtwb3NpdGlvbjphYnNvbHV0ZTtsZWZ0OjUw'
-    'JTt0b3A6LTdweDt3aWR0aDo0NnB4O2hlaWdodDo0NnB4O21hcmdpbi1sZWZ0Oi0yM3B4O2JvcmRlci1yYWRpdXM6NTAlO2JhY2tn'
-    'cm91bmQ6cmFkaWFsLWdyYWRpZW50KGNpcmNsZSxyZ2JhKDk5LDEwMiwyNDEsLjYpLHRyYW5zcGFyZW50IDcwJSk7ei1pbmRleDot'
-    'MTthbmltYXRpb246eGJyIDJzIGVhc2UtaW4tb3V0IGluZmluaXRlfS5ib3R0b20tbmF2IGEuYWN0aXZlIHN2Z3t0cmFuc2Zvcm06'
-    'bm9uZTtmaWx0ZXI6ZHJvcC1zaGFkb3coMCAwIDZweCB2YXIoLS1wcmltYXJ5KSl9QGtleWZyYW1lcyB4YnJ7MCUsMTAwJXt0cmFu'
-    'c2Zvcm06c2NhbGUoLjkpO29wYWNpdHk6Ljh9NTAle3RyYW5zZm9ybTpzY2FsZSgxLjI1KTtvcGFjaXR5OjF9fWJvZHl7cGFkZGlu'
-    'Zy1ib3R0b206MTA0cHh9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwubmF2OjphZnRlciwubmF2'
-    'IC5icmFuZDo6YmVmb3JlLC5uYXYgLmJyYW5kLXRleHQsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5h'
-    'djo6YWZ0ZXIsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmFmdGVyLC5ib3R0b20tbmF2IGEgc3Zne2FuaW1h'
-    'dGlvbjpub25lICFpbXBvcnRhbnR9fS5ib3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0'
-    'eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwfScpLCAoJ3hrZXknLCAn'
-    '2KPYstix2KfYsSDYq9mE2KfYq9mK2Kkg2KfZhNij2KjYudin2K8nLCAnLmJvdHRvbS1uYXZ7bGVmdDoxMnB4O3JpZ2h0OjEycHg7'
-    'Ym90dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFyZWEtaW5zZXQtYm90dG9tKSk7aGVpZ2h0OjcwcHg7cGFkZGluZzowIDZweDtn'
-    'YXA6NnB4O2JvcmRlci1yYWRpdXM6MjRweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDp2YXIoLS1i'
-    'ZzIpO2JveC1zaGFkb3c6MCAxMHB4IDI2cHggcmdiYSgwLDAsMCwuNCl9LmJvdHRvbS1uYXYgYXtoZWlnaHQ6NTRweDtib3JkZXIt'
-    'cmFkaXVzOjE2cHg7YmFja2dyb3VuZDp2YXIoLS1jYXJkMik7Ym94LXNoYWRvdzowIDRweCAwIHJnYmEoMCwwLDAsLjQ1KTt0cmFu'
-    'c2l0aW9uOnRyYW5zZm9ybSAuMTJzLGJveC1zaGFkb3cgLjEyc30uYm90dG9tLW5hdiBhLmFjdGl2ZXt0cmFuc2Zvcm06dHJhbnNs'
-    'YXRlWSgzcHgpO2JveC1zaGFkb3c6MCAxcHggMCByZ2JhKDAsMCwwLC40NSk7YmFja2dyb3VuZDp2YXIoLS1ncmFkaWVudCx2YXIo'
-    'LS1wcmltYXJ5KSk7Y29sb3I6I2ZmZn0uYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7dHJhbnNmb3JtOm5vbmU7ZmlsdGVyOm5vbmV9'
-    'Ym9keXtwYWRkaW5nLWJvdHRvbToxMDhweH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsubmF2LC5uYXY6'
-    'OmFmdGVyLC5uYXYgLmJyYW5kOjpiZWZvcmUsLm5hdiAuYnJhbmQtdGV4dCwuYm90dG9tLW5hdiwuYm90dG9tLW5hdjo6YmVmb3Jl'
-    'LC5ib3R0b20tbmF2OjphZnRlciwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJvdHRvbS1uYXYg'
-    'YSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFu'
-    'dDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudDt3aGl0ZS1zcGFjZTpub3dyYXB9Jyks'
-    'ICgneXdhdmUnLCAn2KrZhdmI2YrYrCcsICcuYm90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6MTJweDtib3R0b206Y2FsYygxMHB4'
-    'ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pKTtoZWlnaHQ6NzRweDtwYWRkaW5nOjAgNnB4O2JvcmRlci1yYWRpdXM6Mjhw'
-    'eDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3gtc2hhZG93OjAgMTBweCAz'
-    'MHB4IHJnYmEoMCwwLDAsLjQpO292ZXJmbG93OnZpc2libGV9LmJvdHRvbS1uYXYgYXtoZWlnaHQ6NTBweDtib3JkZXItcmFkaXVz'
-    'OjE4cHh9LmJvdHRvbS1uYXYgYSBzdmd7dHJhbnNmb3JtOm5vbmUgIWltcG9ydGFudDtmaWx0ZXI6bm9uZX1ib2R5e3BhZGRpbmct'
-    'Ym90dG9tOjExMnB4fS5ib3R0b20tbmF2IGF7dHJhbnNpdGlvbjp0cmFuc2Zvcm0gLjRzIGN1YmljLWJlemllciguMzQsMS41Niwu'
-    'NjQsMSksYmFja2dyb3VuZCAuM3MsY29sb3IgLjNzICFpbXBvcnRhbnR9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFj'
-    'dGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQo'
-    'MSkuYWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTBweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRo'
-    'LWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRvbS1uYXY6aGFz'
-    'KGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTNweCl9LmJvdHRvbS1u'
-    'YXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJweCl9LmJv'
-    'dHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTFw'
-    'eCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0'
-    'ZVkoOHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMikuYWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0cmFuc2Zvcm06dHJh'
-    'bnNsYXRlWSgtMTBweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNm'
-    'b3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDQp'
-    'e3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpIGE6bnRoLWNo'
-    'aWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0zcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpIGE6'
-    'bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKS5hY3Rp'
-    'dmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDhweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMp'
-    'LmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNo'
-    'aWxkKDMpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2Omhhcyhh'
-    'Om50aC1jaGlsZCgzKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4KX0uYm90dG9tLW5h'
-    'djpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKSBhOm50aC1jaGlsZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtNnB4KX0uYm90'
-    'dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtM3B4'
-    'KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRl'
-    'WSg4cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFu'
-    'c2xhdGVZKC0zcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9y'
-    'bTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3Ry'
-    'YW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKSBhOm50aC1jaGls'
-    'ZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTBweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpLmFjdGl2ZSkgYTpu'
-    'dGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpLmFjdGl2'
-    'ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSku'
-    'YWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hp'
-    'bGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtM3B4KX0uYm90dG9tLW5hdjpoYXMoYTpu'
-    'dGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtNnB4KX0uYm90dG9tLW5hdjpo'
-    'YXMoYTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTBweCl9LmJvdHRv'
-    'bS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgp'
-    'fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZ'
-    'KDhweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5z'
-    'bGF0ZVkoLTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3Jt'
-    'OnRyYW5zbGF0ZVkoLTJweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJh'
-    'bnNmb3JtOnRyYW5zbGF0ZVkoLTNweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgtY2hpbGQo'
-    'NCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgt'
-    'Y2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKTphY3RpdmUp'
-    'IGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDhweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpOmFj'
-    'dGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGls'
-    'ZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50'
-    'aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0zcHgpfS5ib3R0b20tbmF2Omhh'
-    'cyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpfS5ib3R0b20t'
-    'bmF2OmhhcyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xcHgpfS5i'
-    'b3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKTphY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDhw'
-    'eCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0'
-    'ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKTphY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0'
-    'cmFuc2xhdGVZKC0xMHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMik6YWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFu'
-    'c2Zvcm06dHJhbnNsYXRlWSgtNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMik6YWN0aXZlKSBhOm50aC1jaGlsZCg1'
-    'KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtM3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMik6YWN0aXZlKSBhOm50aC1j'
-    'aGlsZCg2KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMyk6YWN0aXZlKSBh'
-    'Om50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg4cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKTphY3Rp'
-    'dmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgz'
-    'KTphY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgt'
-    'Y2hpbGQoMyk6YWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTBweCl9LmJvdHRvbS1uYXY6aGFz'
-    'KGE6bnRoLWNoaWxkKDMpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRvbS1u'
-    'YXY6aGFzKGE6bnRoLWNoaWxkKDMpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTNweCl9LmJv'
-    'dHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOHB4'
-    'KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRl'
-    'WSgtM3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJh'
-    'bnNsYXRlWSgtNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zv'
-    'cm06dHJhbnNsYXRlWSgtMTBweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7'
-    'dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KTphY3RpdmUpIGE6bnRoLWNo'
-    'aWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1KTphY3RpdmUpIGE6'
-    'bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDhweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpOmFjdGl2'
-    'ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUp'
-    'OmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTNweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNo'
-    'aWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRvbS1uYXY6aGFzKGE6'
-    'bnRoLWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2'
-    'OmhhcyhhOm50aC1jaGlsZCg1KTphY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4KX0uYm90'
-    'dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNik6YWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg4cHgp'
-    'fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZ'
-    'KC0xcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9ybTp0cmFu'
-    'c2xhdGVZKC0ycHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9y'
-    'bTp0cmFuc2xhdGVZKC0zcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3Ry'
-    'YW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxk'
-    'KDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4KX0uYm90dG9tLW5hdiBhLmFjdGl2ZXtiYWNrZ3JvdW5kOnZhcigtLWdyYWRp'
-    'ZW50LHZhcigtLXByaW1hcnkpKTtjb2xvcjojZmZmO2JveC1zaGFkb3c6MCA2cHggMTZweCByZ2JhKDk5LDEwMiwyNDEsLjQ1KX0u'
-    'Ym90dG9tLW5hdiBhIHNwYW57ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29w'
-    'YWNpdHk6MSAhaW1wb3J0YW50O3doaXRlLXNwYWNlOm5vd3JhcH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNl'
-    'KXsuYm90dG9tLW5hdiBhLC5ib3R0b20tbmF2IGEgc3Zne3RyYW5zaXRpb246bm9uZSAhaW1wb3J0YW50O2FuaW1hdGlvbjpub25l'
-    'ICFpbXBvcnRhbnR9fScpLCAoJ3l0aXJlJywgJ9mD2YHYsScsICcuYm90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6MTJweDtib3R0'
-    'b206Y2FsYygxMHB4ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pKTtoZWlnaHQ6NzRweDtwYWRkaW5nOjAgNnB4O2JvcmRl'
-    'ci1yYWRpdXM6MjhweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3gtc2hh'
-    'ZG93OjAgMTBweCAzMHB4IHJnYmEoMCwwLDAsLjQpO292ZXJmbG93OnZpc2libGV9LmJvdHRvbS1uYXYgYXtoZWlnaHQ6NTBweDti'
-    'b3JkZXItcmFkaXVzOjE4cHh9LmJvdHRvbS1uYXYgYSBzdmd7dHJhbnNmb3JtOm5vbmUgIWltcG9ydGFudDtmaWx0ZXI6bm9uZX1i'
-    'b2R5e3BhZGRpbmctYm90dG9tOjExMnB4fS5ib3R0b20tbmF2IGF7dHJhbnNpdGlvbjp0cmFuc2Zvcm0gLjRzIGN1YmljLWJlemll'
-    'ciguMzQsMS41NiwuNjQsMSksYmFja2dyb3VuZCAuM3MsY29sb3IgLjNzICFpbXBvcnRhbnR9LmJvdHRvbS1uYXY6aGFzKGE6bnRo'
-    'LWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoN3B4KX0uYm90dG9tLW5hdjpoYXMo'
-    'YTpudGgtY2hpbGQoMSkuYWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTBweCl9LmJvdHRvbS1u'
-    'YXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJv'
-    'dHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTNw'
-    'eCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0'
-    'ZVkoLTJweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRy'
-    'YW5zbGF0ZVkoLTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNm'
-    'b3JtOnRyYW5zbGF0ZVkoN3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMikuYWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0'
-    'cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTBweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSkgYTpudGgtY2hp'
-    'bGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpIGE6'
-    'bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3Rp'
-    'dmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0zcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgy'
-    'KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1j'
-    'aGlsZCgzKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDdweCl9LmJvdHRvbS1uYXY6aGFzKGE6'
-    'bnRoLWNoaWxkKDMpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRvbS1uYXY6'
-    'aGFzKGE6bnRoLWNoaWxkKDMpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0'
-    'b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4'
-    'KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKSBhOm50aC1jaGlsZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRl'
-    'WSgtNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zvcm06dHJh'
-    'bnNsYXRlWSgtM3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zv'
-    'cm06dHJhbnNsYXRlWSg3cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3Ry'
-    'YW5zZm9ybTp0cmFuc2xhdGVZKC0zcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRoLWNoaWxk'
-    'KDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRo'
-    'LWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZl'
-    'KSBhOm50aC1jaGlsZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTBweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQp'
-    'LmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNo'
-    'aWxkKDUpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoN3B4KX0uYm90dG9tLW5hdjpoYXMoYTpu'
-    'dGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KX0uYm90dG9tLW5hdjpo'
-    'YXMoYTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtM3B4KX0uYm90dG9t'
-    'LW5hdjpoYXMoYTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtNnB4KX0u'
-    'Ym90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgt'
-    'MTBweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5z'
-    'bGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9y'
-    'bTp0cmFuc2xhdGVZKDdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJh'
-    'bnNmb3JtOnRyYW5zbGF0ZVkoLTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgtY2hpbGQo'
-    'Mil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgt'
-    'Y2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTNweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkg'
-    'YTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFj'
-    'dGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGls'
-    'ZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRo'
-    'LWNoaWxkKDEpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2Omhh'
-    'cyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20t'
-    'bmF2OmhhcyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0zcHgpfS5i'
-    'b3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0y'
-    'cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xh'
-    'dGVZKC0xcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKTphY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9ybTp0'
-    'cmFuc2xhdGVZKDdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNm'
-    'b3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKTphY3RpdmUpIGE6bnRoLWNoaWxkKDMp'
-    'e3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMik6YWN0aXZlKSBhOm50aC1j'
-    'aGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMik6YWN0aXZlKSBh'
-    'Om50aC1jaGlsZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtM3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMik6YWN0'
-    'aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQo'
-    'Myk6YWN0aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg3cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1j'
-    'aGlsZCgzKTphY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2Omhhcyhh'
-    'Om50aC1jaGlsZCgzKTphY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4KX0uYm90dG9tLW5h'
-    'djpoYXMoYTpudGgtY2hpbGQoMyk6YWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTBweCl9LmJv'
-    'dHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZw'
-    'eCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0'
-    'ZVkoLTNweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRy'
-    'YW5zbGF0ZVkoN3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0cmFuc2Zv'
-    'cm06dHJhbnNsYXRlWSgtM3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0'
-    'cmFuc2Zvcm06dHJhbnNsYXRlWSgtNnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGls'
-    'ZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTBweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpOmFjdGl2ZSkgYTpu'
-    'dGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KTphY3Rp'
-    'dmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1'
-    'KTphY3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNo'
-    'aWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJweCl9LmJvdHRvbS1uYXY6aGFzKGE6'
-    'bnRoLWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTNweCl9LmJvdHRvbS1uYXY6'
-    'aGFzKGE6bnRoLWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTZweCl9LmJvdHRv'
-    'bS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEwcHgp'
-    'fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1KTphY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZ'
-    'KC0xMHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNik6YWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zvcm06dHJh'
-    'bnNsYXRlWSg3cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9y'
-    'bTp0cmFuc2xhdGVZKC0xcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3Ry'
-    'YW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxk'
-    'KDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0zcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRo'
-    'LWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC02cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUp'
-    'IGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMHB4KX0uYm90dG9tLW5hdiBhLmFjdGl2ZXtjb2xvcjp2YXIo'
-    'LS1wcmltYXJ5Mil9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne2JveC1zaXppbmc6Y29udGVudC1ib3g7d2lkdGg6MTZweDtoZWln'
-    'aHQ6MTZweDtwYWRkaW5nOjVweDtib3JkZXItcmFkaXVzOjUwJTtib3JkZXI6M3B4IHNvbGlkIHZhcigtLXByaW1hcnkyKTtiYWNr'
-    'Z3JvdW5kOnZhcigtLWJnMik7Ym94LXNoYWRvdzowIDAgMTRweCB2YXIoLS1wcmltYXJ5KSxpbnNldCAwIDAgOHB4IHJnYmEoMCww'
-    'LDAsLjUpfS5ib3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBv'
-    'cnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwfUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlv'
-    'bjpyZWR1Y2Upey5ib3R0b20tbmF2IGEsLmJvdHRvbS1uYXYgYSBzdmd7dHJhbnNpdGlvbjpub25lICFpbXBvcnRhbnQ7YW5pbWF0'
-    'aW9uOm5vbmUgIWltcG9ydGFudH19JyksICgneXBpbicsICfYr9io2YjYsycsICcuYm90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6'
-    'MTJweDtib3R0b206Y2FsYygxMHB4ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pKTtoZWlnaHQ6NzRweDtwYWRkaW5nOjAg'
-    'NnB4O2JvcmRlci1yYWRpdXM6MjhweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDp2YXIoLS1jYXJk'
-    'KTtib3gtc2hhZG93OjAgMTBweCAzMHB4IHJnYmEoMCwwLDAsLjQpO292ZXJmbG93OnZpc2libGV9LmJvdHRvbS1uYXYgYXtoZWln'
-    'aHQ6NTBweDtib3JkZXItcmFkaXVzOjE4cHh9LmJvdHRvbS1uYXYgYSBzdmd7dHJhbnNmb3JtOm5vbmUgIWltcG9ydGFudDtmaWx0'
-    'ZXI6bm9uZX1ib2R5e3BhZGRpbmctYm90dG9tOjExMnB4fS5ib3R0b20tbmF2IGF7dHJhbnNpdGlvbjp0cmFuc2Zvcm0gLjRzIGN1'
-    'YmljLWJlemllciguMywxLjksLjUsMSksYmFja2dyb3VuZCAuM3MsY29sb3IgLjNzICFpbXBvcnRhbnR9LmJvdHRvbS1uYXY6aGFz'
-    'KGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOXB4KX0uYm90dG9tLW5h'
-    'djpoYXMoYTpudGgtY2hpbGQoMSkuYWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTRweCl9LmJv'
-    'dHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLThw'
-    'eCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0'
-    'ZVkoLTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRy'
-    'YW5zbGF0ZVkoLTJweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNm'
-    'b3JtOnRyYW5zbGF0ZVkoLTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7'
-    'dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOXB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMikuYWN0aXZlKSBhOm50aC1jaGls'
-    'ZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSkgYTpu'
-    'dGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTE0cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3Rp'
-    'dmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC04cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgy'
-    'KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC00cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1j'
-    'aGlsZCgyKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpfS5ib3R0b20tbmF2Omhhcyhh'
-    'Om50aC1jaGlsZCgzKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDlweCl9LmJvdHRvbS1uYXY6'
-    'aGFzKGE6bnRoLWNoaWxkKDMpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLThweCl9LmJvdHRv'
-    'bS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTE0cHgp'
-    'fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZ'
-    'KC0xNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKSBhOm50aC1jaGlsZCg1KXt0cmFuc2Zvcm06dHJh'
-    'bnNsYXRlWSgtOHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zv'
-    'cm06dHJhbnNsYXRlWSgtNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0'
-    'cmFuc2Zvcm06dHJhbnNsYXRlWSg5cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRoLWNoaWxk'
-    'KDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC00cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRo'
-    'LWNoaWxkKDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC04cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUp'
-    'IGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCku'
-    'YWN0aXZlKSBhOm50aC1jaGlsZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNo'
-    'aWxkKDQpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLThweCl9LmJvdHRvbS1uYXY6aGFzKGE6'
-    'bnRoLWNoaWxkKDUpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOXB4KX0uYm90dG9tLW5hdjpo'
-    'YXMoYTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KX0uYm90dG9t'
-    'LW5hdjpoYXMoYTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtNHB4KX0u'
-    'Ym90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgt'
-    'OHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNs'
-    'YXRlWSgtMTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3Jt'
-    'OnRyYW5zbGF0ZVkoLTE0cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3Ry'
-    'YW5zZm9ybTp0cmFuc2xhdGVZKDlweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgtY2hpbGQo'
-    'MSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgt'
-    'Y2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkg'
-    'YTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFj'
-    'dGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLThweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxk'
-    'KDYpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTE0cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50'
-    'aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDlweCl9LmJvdHRvbS1uYXY6aGFz'
-    'KGE6bnRoLWNoaWxkKDEpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTE0cHgpfS5ib3R0b20t'
-    'bmF2OmhhcyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC04cHgpfS5i'
-    'b3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC00'
-    'cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xh'
-    'dGVZKC0ycHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKTphY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0'
-    'cmFuc2xhdGVZKC0xcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKTphY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5z'
-    'Zm9ybTp0cmFuc2xhdGVZKDlweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7'
-    'dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTE0cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKTphY3RpdmUpIGE6bnRoLWNo'
-    'aWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMik6YWN0aXZlKSBh'
-    'Om50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtOHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMik6YWN0'
-    'aXZlKSBhOm50aC1jaGlsZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQo'
-    'Mik6YWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgt'
-    'Y2hpbGQoMyk6YWN0aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg5cHgpfS5ib3R0b20tbmF2Omhhcyhh'
-    'Om50aC1jaGlsZCgzKTphY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC04cHgpfS5ib3R0b20tbmF2'
-    'OmhhcyhhOm50aC1jaGlsZCgzKTphY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xNHB4KX0uYm90'
-    'dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMyk6YWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTRw'
-    'eCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0'
-    'ZVkoLThweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRy'
-    'YW5zbGF0ZVkoLTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNm'
-    'b3JtOnRyYW5zbGF0ZVkoOXB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0'
-    'cmFuc2Zvcm06dHJhbnNsYXRlWSgtNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGls'
-    'ZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtOHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50'
-    'aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpOmFjdGl2'
-    'ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTE0cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0'
-    'KTphY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC04cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1j'
-    'aGlsZCg1KTphY3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDlweCl9LmJvdHRvbS1uYXY6aGFzKGE6'
-    'bnRoLWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJweCl9LmJvdHRvbS1uYXY6'
-    'aGFzKGE6bnRoLWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTRweCl9LmJvdHRv'
-    'bS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLThweCl9'
-    'LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVko'
-    'LTE0cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1KTphY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFu'
-    'c2xhdGVZKC0xNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNik6YWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zv'
-    'cm06dHJhbnNsYXRlWSg5cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3Ry'
-    'YW5zZm9ybTp0cmFuc2xhdGVZKC0xcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxk'
-    'KDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRo'
-    'LWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC00cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTphY3RpdmUp'
-    'IGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC04cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KTph'
-    'Y3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xNHB4KX0uYm90dG9tLW5hdiBhLmFjdGl2ZXtjb2xv'
-    'cjojZmZmO2JhY2tncm91bmQ6dmFyKC0tcHJpbWFyeSk7Ym9yZGVyLXJhZGl1czoxOHB4IDE4cHggNTAlIDUwJTtib3gtc2hhZG93'
-    'OjAgMCAxOHB4IHZhcigtLXByaW1hcnkpLDAgOHB4IDE4cHggcmdiYSgwLDAsMCwuNCl9LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3Bs'
-    'YXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudDt3aGl0'
-    'ZS1zcGFjZTpub3dyYXB9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7LmJvdHRvbS1uYXYgYSwuYm90dG9t'
-    'LW5hdiBhIHN2Z3t0cmFuc2l0aW9uOm5vbmUgIWltcG9ydGFudDthbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0nKSwgKCd5cmlu'
-    'ZycsICfYr9in2KbYsdipJywgJy5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4O2JvdHRvbTpjYWxjKDEwcHggKyBlbnYo'
-    'c2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdodDo3NHB4O3BhZGRpbmc6MCA2cHg7Ym9yZGVyLXJhZGl1czoyOHB4O2JvcmRl'
-    'cjoxcHggc29saWQgdmFyKC0tYm9yZGVyKTtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpO2JveC1zaGFkb3c6MCAxMHB4IDMwcHggcmdi'
-    'YSgwLDAsMCwuNCk7b3ZlcmZsb3c6dmlzaWJsZX0uYm90dG9tLW5hdiBhe2hlaWdodDo1MHB4O2JvcmRlci1yYWRpdXM6MThweH0u'
-    'Ym90dG9tLW5hdiBhIHN2Z3t0cmFuc2Zvcm06bm9uZSAhaW1wb3J0YW50O2ZpbHRlcjpub25lfWJvZHl7cGFkZGluZy1ib3R0b206'
-    'MTEycHh9LmJvdHRvbS1uYXYgYXt0cmFuc2l0aW9uOnRyYW5zZm9ybSAuNHMgY3ViaWMtYmV6aWVyKC4zLDEuNywuNSwxKSxiYWNr'
-    'Z3JvdW5kIC4zcyxjb2xvciAuM3MgIWltcG9ydGFudH0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMSkuYWN0aXZlKSBhOm50'
-    'aC1jaGlsZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg4cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKS5hY3RpdmUp'
-    'IGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMXB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMSku'
-    'YWN0aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtN3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hp'
-    'bGQoMSkuYWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpu'
-    'dGgtY2hpbGQoMSkuYWN0aXZlKSBhOm50aC1jaGlsZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KX0uYm90dG9tLW5hdjpo'
-    'YXMoYTpudGgtY2hpbGQoMSkuYWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMXB4KX0uYm90dG9t'
-    'LW5hdjpoYXMoYTpudGgtY2hpbGQoMikuYWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg4cHgpfS5i'
-    'b3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0x'
-    'MXB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMikuYWN0aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNs'
-    'YXRlWSgtMTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3Jt'
-    'OnRyYW5zbGF0ZVkoLTdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJh'
-    'bnNmb3JtOnRyYW5zbGF0ZVkoLTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpLmFjdGl2ZSkgYTpudGgtY2hpbGQo'
-    'Nil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpLmFjdGl2ZSkgYTpudGgt'
-    'Y2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKSBh'
-    'Om50aC1jaGlsZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtN3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0'
-    'aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxk'
-    'KDMpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTExcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50'
-    'aC1jaGlsZCgzKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC03cHgpfS5ib3R0b20tbmF2Omhh'
-    'cyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC00cHgpfS5ib3R0b20t'
-    'bmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDhweCl9LmJv'
-    'dHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTRw'
-    'eCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0'
-    'ZVkoLTdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpLmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRy'
-    'YW5zbGF0ZVkoLTExcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5z'
-    'Zm9ybTp0cmFuc2xhdGVZKC0xMXB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKSBhOm50aC1jaGlsZCg2'
-    'KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtN3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1j'
-    'aGlsZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg4cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1KS5hY3RpdmUpIGE6'
-    'bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1KS5hY3Rp'
-    'dmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC00cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1'
-    'KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC03cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1j'
-    'aGlsZCg1KS5hY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMXB4KX0uYm90dG9tLW5hdjpoYXMo'
-    'YTpudGgtY2hpbGQoNSkuYWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTFweCl9LmJvdHRvbS1u'
-    'YXY6aGFzKGE6bnRoLWNoaWxkKDYpLmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOHB4KX0uYm90'
-    'dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNikuYWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMXB4'
-    'KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNikuYWN0aXZlKSBhOm50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRl'
-    'WSgtMnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNikuYWN0aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJh'
-    'bnNsYXRlWSgtNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNikuYWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zv'
-    'cm06dHJhbnNsYXRlWSgtN3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNikuYWN0aXZlKSBhOm50aC1jaGlsZCg1KXt0'
-    'cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpOmFjdGl2ZSkgYTpudGgtY2hp'
-    'bGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMSk6YWN0aXZlKSBhOm50'
-    'aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEpOmFjdGl2'
-    'ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDEp'
-    'OmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNo'
-    'aWxkKDEpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJweCl9LmJvdHRvbS1uYXY6aGFzKGE6'
-    'bnRoLWNoaWxkKDEpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTFweCl9LmJvdHRvbS1uYXY6'
-    'aGFzKGE6bnRoLWNoaWxkKDIpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOHB4KX0uYm90dG9t'
-    'LW5hdjpoYXMoYTpudGgtY2hpbGQoMik6YWN0aXZlKSBhOm50aC1jaGlsZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTFweCl9'
-    'LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDIpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0ZVko'
-    'LTExcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKTphY3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFu'
-    'c2xhdGVZKC03cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKTphY3RpdmUpIGE6bnRoLWNoaWxkKDUpe3RyYW5zZm9y'
-    'bTp0cmFuc2xhdGVZKC00cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKTphY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3Ry'
-    'YW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKTphY3RpdmUpIGE6bnRoLWNoaWxk'
-    'KDMpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDhweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpOmFjdGl2ZSkgYTpudGgt'
-    'Y2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpOmFjdGl2ZSkg'
-    'YTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTExcHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKTph'
-    'Y3RpdmUpIGE6bnRoLWNoaWxkKDQpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMXB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hp'
-    'bGQoMyk6YWN0aXZlKSBhOm50aC1jaGlsZCg1KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtN3B4KX0uYm90dG9tLW5hdjpoYXMoYTpu'
-    'dGgtY2hpbGQoMyk6YWN0aXZlKSBhOm50aC1jaGlsZCg2KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtNHB4KX0uYm90dG9tLW5hdjpo'
-    'YXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg4cHgpfS5ib3R0b20t'
-    'bmF2OmhhcyhhOm50aC1jaGlsZCg0KTphY3RpdmUpIGE6bnRoLWNoaWxkKDEpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC00cHgpfS5i'
-    'b3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KTphY3RpdmUpIGE6bnRoLWNoaWxkKDIpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKC03'
-    'cHgpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KTphY3RpdmUpIGE6bnRoLWNoaWxkKDMpe3RyYW5zZm9ybTp0cmFuc2xh'
-    'dGVZKC0xMXB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCk6YWN0aXZlKSBhOm50aC1jaGlsZCg1KXt0cmFuc2Zvcm06'
-    'dHJhbnNsYXRlWSgtMTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDQpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJh'
-    'bnNmb3JtOnRyYW5zbGF0ZVkoLTdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQo'
-    'NSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoOHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSk6YWN0aXZlKSBhOm50aC1j'
-    'aGlsZCgxKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSk6YWN0aXZlKSBh'
-    'Om50aC1jaGlsZCgyKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtNHB4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSk6YWN0'
-    'aXZlKSBhOm50aC1jaGlsZCgzKXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtN3B4KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQo'
-    'NSk6YWN0aXZlKSBhOm50aC1jaGlsZCg0KXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMTFweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRo'
-    'LWNoaWxkKDUpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTExcHgpfS5ib3R0b20tbmF2Omhh'
-    'cyhhOm50aC1jaGlsZCg2KTphY3RpdmUpIGE6bnRoLWNoaWxkKDYpe3RyYW5zZm9ybTp0cmFuc2xhdGVZKDhweCl9LmJvdHRvbS1u'
-    'YXY6aGFzKGE6bnRoLWNoaWxkKDYpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMSl7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTFweCl9LmJv'
-    'dHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMil7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTJw'
-    'eCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpOmFjdGl2ZSkgYTpudGgtY2hpbGQoMyl7dHJhbnNmb3JtOnRyYW5zbGF0'
-    'ZVkoLTRweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNCl7dHJhbnNmb3JtOnRy'
-    'YW5zbGF0ZVkoLTdweCl9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYpOmFjdGl2ZSkgYTpudGgtY2hpbGQoNSl7dHJhbnNm'
-    'b3JtOnRyYW5zbGF0ZVkoLTExcHgpfS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKX0uYm90dG9tLW5h'
-    'diBhLmFjdGl2ZSBzdmd7Ym94LXNpemluZzpjb250ZW50LWJveDt3aWR0aDoxOHB4O2hlaWdodDoxOHB4O3BhZGRpbmc6N3B4O2Jv'
-    'cmRlci1yYWRpdXM6NTAlO2NvbG9yOiNmZmY7YmFja2dyb3VuZDp2YXIoLS1ncmFkaWVudCx2YXIoLS1wcmltYXJ5KSk7Ym94LXNo'
-    'YWRvdzowIDAgMCA0cHggdmFyKC0tYmcyKSwwIDZweCAxNnB4IHJnYmEoOTksMTAyLDI0MSwuNTUpfS5ib3R0b20tbmF2IGEgc3Bh'
-    'bntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRh'
-    'bnQ7d2hpdGUtc3BhY2U6bm93cmFwfUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5ib3R0b20tbmF2IGEs'
-    'LmJvdHRvbS1uYXYgYSBzdmd7dHJhbnNpdGlvbjpub25lICFpbXBvcnRhbnQ7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19Jyld'
-    'ClRPUF9TVFlMRVMgPSBbKCd0c2hpbmUnLCAn2YTZhdi52KfZhicsICcubmF2e292ZXJmbG93OmhpZGRlbjtiYWNrZ3JvdW5kOnZh'
-    'cigtLWNhcmQpO2JvcmRlci1ib3R0b206MXB4IHNvbGlkIHZhcigtLWJvcmRlcil9Lm5hdjo6YWZ0ZXJ7Y29udGVudDoiIjtwb3Np'
-    'dGlvbjphYnNvbHV0ZTt0b3A6MDtib3R0b206MDt3aWR0aDo2MHB4O2xlZnQ6LTgwcHg7YmFja2dyb3VuZDpsaW5lYXItZ3JhZGll'
-    'bnQoMTAwZGVnLHRyYW5zcGFyZW50LHJnYmEoMjU1LDI1NSwyNTUsLjIpLHRyYW5zcGFyZW50KTt0cmFuc2Zvcm06c2tld1goLTIw'
-    'ZGVnKTthbmltYXRpb246ZHpzd2VlcCA0cyBlYXNlLWluLW91dCBpbmZpbml0ZTtwb2ludGVyLWV2ZW50czpub25lfUBrZXlmcmFt'
-    'ZXMgZHpzd2VlcHswJXtsZWZ0Oi04MHB4fTYwJSwxMDAle2xlZnQ6MTEwJX19Lm5hdiAuYnJhbmQtdGV4dHt3aGl0ZS1zcGFjZTpu'
-    'b3dyYXB9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwubmF2OjphZnRlciwuYm90dG9tLW5hdiwu'
-    'Ym90dG9tLW5hdjo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwuYm90dG9tLW5hdiBh'
-    'IHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0nKSwgKCd0d2F2ZScsICfZhdmI2KzYqScsICcubmF2e2JvcmRlci1ib3R0'
-    'b206MDtwYWRkaW5nLWJvdHRvbToxOHB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCl9Lm5hdjo6YWZ0ZXJ7Y29udGVudDoiIjtwb3Np'
-    'dGlvbjphYnNvbHV0ZTtsZWZ0OjA7cmlnaHQ6MDtib3R0b206LTFweDtoZWlnaHQ6MTJweDtiYWNrZ3JvdW5kOnJhZGlhbC1ncmFk'
-    'aWVudChjaXJjbGUgYXQgMTBweCAtMnB4LHRyYW5zcGFyZW50IDEwcHgsdmFyKC0tcHJpbWFyeSkgMTFweCAxM3B4LHRyYW5zcGFy'
-    'ZW50IDE0cHgpIDAgMC8yMHB4IDEycHggcmVwZWF0LXg7YW5pbWF0aW9uOmR6d2F2ZSAxLjZzIGxpbmVhciBpbmZpbml0ZTtwb2lu'
-    'dGVyLWV2ZW50czpub25lfUBrZXlmcmFtZXMgZHp3YXZle3Rve2JhY2tncm91bmQtcG9zaXRpb246MjBweCAwfX0ubmF2IC5icmFu'
-    'ZC10ZXh0e3doaXRlLXNwYWNlOm5vd3JhcH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsubmF2LC5uYXY6'
-    'OmFmdGVyLC5ib3R0b20tbmF2LC5ib3R0b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6'
-    'OmFmdGVyLC5ib3R0b20tbmF2IGEgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fScpLCAoJ3RmbG93JywgJ9iq2K/ZgdmC'
-    'JywgJy5uYXZ7Ym9yZGVyLWJvdHRvbTowO2JhY2tncm91bmQ6dmFyKC0tY2FyZCl9Lm5hdjo6YWZ0ZXJ7Y29udGVudDoiIjtwb3Np'
-    'dGlvbjphYnNvbHV0ZTtsZWZ0OjA7cmlnaHQ6MDtib3R0b206MDtoZWlnaHQ6M3B4O2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50'
-    'KDkwZGVnLHRyYW5zcGFyZW50LHZhcigtLWcxLCM2MzY2ZjEpLHZhcigtLWczLCMwNmI2ZDQpLHZhcigtLWcyLCM4YjVjZjYpLHRy'
-    'YW5zcGFyZW50KTtiYWNrZ3JvdW5kLXNpemU6MjAwJSAxMDAlO2FuaW1hdGlvbjpkemZsb3cgM3MgbGluZWFyIGluZmluaXRlfUBr'
-    'ZXlmcmFtZXMgZHpmbG93e3Rve2JhY2tncm91bmQtcG9zaXRpb246LTIwMCUgMH19Lm5hdiAuYnJhbmQtdGV4dHt3aGl0ZS1zcGFj'
-    'ZTpub3dyYXB9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwubmF2OjphZnRlciwuYm90dG9tLW5h'
-    'diwuYm90dG9tLW5hdjo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwuYm90dG9tLW5h'
-    'diBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0nKSwgKCd0aXNsYW5kJywgJ9is2LLZitix2KknLCAnLm5hdnt0b3A6'
-    'OHB4O3dpZHRoOmNhbGMoMTAwJSAtIDI0cHgpO21heC13aWR0aDo1MjBweDttYXJnaW46OHB4IGF1dG8gMDtwYWRkaW5nOjhweCAx'
-    'NHB4O2dhcDo4cHg7ZmxleC13cmFwOm5vd3JhcDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7Ym9yZGVyLXJhZGl1czoz'
-    'MHB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRvdzowIDEwcHggMzBweCByZ2JhKDAsMCwwLC40KTthbmltYXRpb246'
-    'ZHpmbCA0cyBlYXNlLWluLW91dCBpbmZpbml0ZX1Aa2V5ZnJhbWVzIGR6Zmx7MCUsMTAwJXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgw'
-    'KX01MCV7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoM3B4KX19Lm5hdiAuYnJhbmR7bWluLXdpZHRoOjA7b3ZlcmZsb3c6aGlkZGVufS5u'
-    'YXYgLmJyYW5kLXRleHR7d2hpdGUtc3BhY2U6bm93cmFwO2ZvbnQtc2l6ZToxNXB4fUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1v'
-    'dGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5hdiBh'
-    'OjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19'
-    'JyksICgndHB1bHNlJywgJ9mG2KjYticsICcubmF2e2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyLWJvdHRvbToxcHggc29s'
-    'aWQgdmFyKC0tcHJpbWFyeSk7YW5pbWF0aW9uOmR6YnIgMi40cyBlYXNlLWluLW91dCBpbmZpbml0ZX1Aa2V5ZnJhbWVzIGR6YnJ7'
-    'MCUsMTAwJXtib3gtc2hhZG93OjAgMnB4IDEwcHggcmdiYSg5OSwxMDIsMjQxLC4yKX01MCV7Ym94LXNoYWRvdzowIDRweCAyNnB4'
-    'IHJnYmEoOTksMTAyLDI0MSwuNjUpfX0ubmF2IC5icmFuZC10ZXh0e3doaXRlLXNwYWNlOm5vd3JhcDthbmltYXRpb246ZHpidCAy'
-    'LjRzIGVhc2UtaW4tb3V0IGluZmluaXRlfUBrZXlmcmFtZXMgZHpidHswJSwxMDAle2ZpbHRlcjpub25lfTUwJXtmaWx0ZXI6ZHJv'
-    'cC1zaGFkb3coMCAwIDhweCB2YXIoLS1wcmltYXJ5KSl9fUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5u'
-    'YXYsLm5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRv'
-    'bS1uYXYgYTo6YWZ0ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19JyksICgndGF1cm9yYScs'
-    'ICfYtNmB2YInLCAnLm5hdntiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCgxMjBkZWcscmdiYSg5OSwxMDIsMjQxLC40KSxyZ2Jh'
-    'KDYsMTgyLDIxMiwuMzUpLHJnYmEoMjM2LDcyLDE1MywuMzUpLHJnYmEoOTksMTAyLDI0MSwuNCkpLHZhcigtLWNhcmQpO2JhY2tn'
-    'cm91bmQtc2l6ZTozMDAlIDMwMCU7YW5pbWF0aW9uOmR6YXVyMiA4cyBlYXNlIGluZmluaXRlO2JvcmRlci1ib3R0b206MXB4IHNv'
-    'bGlkIHZhcigtLWJvcmRlcil9QGtleWZyYW1lcyBkemF1cjJ7MCV7YmFja2dyb3VuZC1wb3NpdGlvbjowIDUwJX01MCV7YmFja2dy'
-    'b3VuZC1wb3NpdGlvbjoxMDAlIDUwJX0xMDAle2JhY2tncm91bmQtcG9zaXRpb246MCA1MCV9fS5uYXYgLmJyYW5kLXRleHR7d2hp'
-    'dGUtc3BhY2U6bm93cmFwfUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLmJv'
-    'dHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJv'
-    'dHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19JyksICgndGdsYXNzJywgJ9iy2KzYp9isJywgJy5uYXZ7'
-    'b3ZlcmZsb3c6aGlkZGVuO2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50KDEzNWRlZyxyZ2JhKDk5LDEwMiwyNDEsLjM1KSxyZ2Jh'
-    'KDYsMTgyLDIxMiwuMjIpKTstd2Via2l0LWJhY2tkcm9wLWZpbHRlcjpibHVyKDIycHgpO2JhY2tkcm9wLWZpbHRlcjpibHVyKDIy'
-    'cHgpO2JvcmRlci1ib3R0b206MXB4IHNvbGlkIHJnYmEoMjU1LDI1NSwyNTUsLjIyKX0ubmF2OjphZnRlcntjb250ZW50OiIiO3Bv'
-    'c2l0aW9uOmFic29sdXRlO3RvcDowO2JvdHRvbTowO3dpZHRoOjcwcHg7bGVmdDotOTBweDtiYWNrZ3JvdW5kOmxpbmVhci1ncmFk'
-    'aWVudCgxMDBkZWcsdHJhbnNwYXJlbnQscmdiYSgyNTUsMjU1LDI1NSwuMjUpLHRyYW5zcGFyZW50KTt0cmFuc2Zvcm06c2tld1go'
-    'LTIwZGVnKTthbmltYXRpb246ZHpzd2VlcDIgNXMgZWFzZS1pbi1vdXQgaW5maW5pdGU7cG9pbnRlci1ldmVudHM6bm9uZX1Aa2V5'
-    'ZnJhbWVzIGR6c3dlZXAyezAle2xlZnQ6LTkwcHh9NTUlLDEwMCV7bGVmdDoxMTAlfX0ubmF2IC5icmFuZC10ZXh0e3doaXRlLXNw'
-    'YWNlOm5vd3JhcH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsubmF2LC5uYXY6OmFmdGVyLC5ib3R0b20t'
-    'bmF2LC5ib3R0b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmFmdGVyLC5ib3R0b20t'
-    'bmF2IGEgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fScpLCAoJ3RuZW9uJywgJ9mG2YrZiNmGJywgJy5uYXZ7dG9wOjhw'
-    'eDttYXJnaW46OHB4IDEwcHggMDtwYWRkaW5nOjEwcHggMTRweDtib3JkZXI6MnB4IHNvbGlkIHRyYW5zcGFyZW50O2JvcmRlci1y'
-    'YWRpdXM6MjBweDtiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCh2YXIoLS1jYXJkKSx2YXIoLS1jYXJkKSkgcGFkZGluZy1ib3gs'
-    'bGluZWFyLWdyYWRpZW50KDkwZGVnLCM2MzY2ZjEsIzA2YjZkNCwjZWM0ODk5LCM2MzY2ZjEpIGJvcmRlci1ib3g7YmFja2dyb3Vu'
-    'ZC1zaXplOjEwMCUgMTAwJSwzMDAlIDEwMCU7YW5pbWF0aW9uOmR6Ym9yZDIgM3MgbGluZWFyIGluZmluaXRlO2JveC1zaGFkb3c6'
-    'MCAwIDIycHggcmdiYSg5OSwxMDIsMjQxLC4zNSl9QGtleWZyYW1lcyBkemJvcmQye3Rve2JhY2tncm91bmQtcG9zaXRpb246MCAw'
-    'LDMwMCUgMH19Lm5hdiAuYnJhbmQtdGV4dHt3aGl0ZS1zcGFjZTpub3dyYXB9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9u'
-    'OnJlZHVjZSl7Lm5hdiwubmF2OjphZnRlciwuYm90dG9tLW5hdiwuYm90dG9tLW5hdjo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmJl'
-    'Zm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwuYm90dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0nKSwg'
-    'KCd0ZHJvcCcsICfZgti32LHYqScsICcubmF2e2JvcmRlci1yYWRpdXM6MCAwIDI4cHggMjhweDtiYWNrZ3JvdW5kOnZhcigtLWNh'
-    'cmQpO2JvcmRlci1ib3R0b206MnB4IHNvbGlkIHZhcigtLXByaW1hcnkpO2JveC1zaGFkb3c6MCAxMHB4IDMwcHggcmdiYSgwLDAs'
-    'MCwuNCk7YW5pbWF0aW9uOmR6ZHJvcCAuOXMgY3ViaWMtYmV6aWVyKC4zNCwxLjU2LC42NCwxKSBib3RofUBrZXlmcmFtZXMgZHpk'
-    'cm9wezAle3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0xMDAlKX0xMDAle3RyYW5zZm9ybTp0cmFuc2xhdGVZKDApfX0ubmF2IC5icmFu'
-    'ZC10ZXh0e3doaXRlLXNwYWNlOm5vd3JhcH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsubmF2LC5uYXY6'
-    'OmFmdGVyLC5ib3R0b20tbmF2LC5ib3R0b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6'
-    'OmFmdGVyLC5ib3R0b20tbmF2IGEgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fScpLCAoJ3Rjb2xvcicsICfYo9mE2YjY'
-    'p9mGJywgJy5uYXZ7Ym9yZGVyLWJvdHRvbTowO2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50KDkwZGVnLCM2MzY2ZjEsIzA2YjZk'
-    'NCwjMTBiOTgxLCNmNTllMGIsI2VjNDg5OSwjNjM2NmYxKTtiYWNrZ3JvdW5kLXNpemU6MzAwJSAxMDAlO2FuaW1hdGlvbjpkemJn'
-    'IDZzIGxpbmVhciBpbmZpbml0ZX1Aa2V5ZnJhbWVzIGR6Ymd7dG97YmFja2dyb3VuZC1wb3NpdGlvbjozMDAlIDB9fS5uYXYgLmJy'
-    'YW5kLXRleHR7YmFja2dyb3VuZDpub25lOy13ZWJraXQtdGV4dC1maWxsLWNvbG9yOiNmZmY7Y29sb3I6I2ZmZjt3aGl0ZS1zcGFj'
-    'ZTpub3dyYXB9Lm5hdiBkaXYgYSwubmF2IGRpdiBidXR0b257Y29sb3I6I2ZmZiAhaW1wb3J0YW50O2JvcmRlci1jb2xvcjpyZ2Jh'
-    'KDI1NSwyNTUsMjU1LC41NSkgIWltcG9ydGFudDtiYWNrZ3JvdW5kOnJnYmEoMjU1LDI1NSwyNTUsLjE4KSAhaW1wb3J0YW50fUBt'
-    'ZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYsLmJvdHRvbS1u'
-    'YXY6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5p'
-    'bWF0aW9uOm5vbmUgIWltcG9ydGFudH19JyksICgneHRfY2hhaW4nLCAn2LPZhNiz2YTYqScsICcubmF2e2JvcmRlci1ib3R0b206'
-    'MDtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpfS5uYXY6OmFmdGVye2NvbnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1dGU7bGVmdDowO3Jp'
-    'Z2h0OjA7Ym90dG9tOjA7aGVpZ2h0OjJweDtiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCg5MGRlZyx2YXIoLS1wcmltYXJ5Mikg'
-    'NTAlLHRyYW5zcGFyZW50IDUwJSkgMCAwLzE2cHggMnB4IHJlcGVhdC14O2FuaW1hdGlvbjp4Y2huIDFzIGxpbmVhciBpbmZpbml0'
-    'ZX1Aa2V5ZnJhbWVzIHhjaG57dG97YmFja2dyb3VuZC1wb3NpdGlvbjoxNnB4IDB9fS5uYXYgLmJyYW5kLXRleHR7d2hpdGUtc3Bh'
-    'Y2U6bm93cmFwfUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLm5hdiAuYnJh'
-    'bmQ6OmJlZm9yZSwubmF2IC5icmFuZC10ZXh0LC5ib3R0b20tbmF2LC5ib3R0b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1uYXY6OmFm'
-    'dGVyLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwuYm90dG9tLW5hdiBhIHN2Z3thbmltYXRpb246'
-    'bm9uZSAhaW1wb3J0YW50fX0nKSwgKCd4dF9jdXJ2ZScsICfZhdmG2K3ZhtmKJywgJy5uYXZ7cGFkZGluZy1ib3R0b206MTZweDti'
-    'YWNrZ3JvdW5kOnZhcigtLWNhcmQpO2JvcmRlci1yYWRpdXM6MCAwIDUwJSA1MCUvMCAwIDIycHggMjJweDtib3JkZXItYm90dG9t'
-    'OjJweCBzb2xpZCB2YXIoLS1wcmltYXJ5KTtib3gtc2hhZG93OjAgMTBweCAyOHB4IHJnYmEoOTksMTAyLDI0MSwuMyl9Lm5hdiAu'
-    'YnJhbmQtdGV4dHt3aGl0ZS1zcGFjZTpub3dyYXB9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwu'
-    'bmF2OjphZnRlciwubmF2IC5icmFuZDo6YmVmb3JlLC5uYXYgLmJyYW5kLXRleHQsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJl'
-    'Zm9yZSwuYm90dG9tLW5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmFmdGVyLC5ib3R0b20t'
-    'bmF2IGEgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fScpLCAoJ3h0X3N0cmlwZScsICfYrti32YjYtycsICcubmF2e2Jv'
-    'cmRlci1ib3R0b206MDtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpfS5uYXY6OmFmdGVye2NvbnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1'
-    'dGU7bGVmdDowO3JpZ2h0OjA7Ym90dG9tOjA7aGVpZ2h0OjRweDtiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCgxMzVkZWcsdmFy'
-    'KC0tcHJpbWFyeSkgMjUlLHRyYW5zcGFyZW50IDI1JSA1MCUsdmFyKC0tcHJpbWFyeSkgNTAlIDc1JSx0cmFuc3BhcmVudCA3NSUp'
-    'IDAgMC8xNnB4IDE2cHg7YW5pbWF0aW9uOnhzdHIgLjhzIGxpbmVhciBpbmZpbml0ZX1Aa2V5ZnJhbWVzIHhzdHJ7dG97YmFja2dy'
-    'b3VuZC1wb3NpdGlvbjoxNnB4IDB9fS5uYXYgLmJyYW5kLXRleHR7d2hpdGUtc3BhY2U6bm93cmFwfUBtZWRpYSAocHJlZmVycy1y'
-    'ZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLm5hdiAuYnJhbmQ6OmJlZm9yZSwubmF2IC5icmFuZC10ZXh0'
-    'LC5ib3R0b20tbmF2LC5ib3R0b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1uYXY6OmFmdGVyLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwu'
-    'Ym90dG9tLW5hdiBhOjphZnRlciwuYm90dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0nKSwgKCd4dF9y'
-    'YWRhcicsICfYsdin2K/Yp9ixJywgJy5uYXZ7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3JkZXItYm90dG9tOjFweCBzb2xpZCB2'
-    'YXIoLS1ib3JkZXIpfS5uYXYgLmJyYW5ke3Bvc2l0aW9uOnJlbGF0aXZlfS5uYXYgLmJyYW5kOjpiZWZvcmV7Y29udGVudDoiIjtw'
-    'b3NpdGlvbjphYnNvbHV0ZTtpbnNldC1pbmxpbmUtc3RhcnQ6MDt0b3A6NTAlO3dpZHRoOjQwcHg7aGVpZ2h0OjQwcHg7bWFyZ2lu'
-    'LXRvcDotMjBweDtib3JkZXItcmFkaXVzOjUwJTtib3JkZXI6MnB4IHNvbGlkIHZhcigtLXByaW1hcnkyKTthbmltYXRpb246eHJh'
-    'ZCAycyBlYXNlLW91dCBpbmZpbml0ZTtwb2ludGVyLWV2ZW50czpub25lfUBrZXlmcmFtZXMgeHJhZHswJXt0cmFuc2Zvcm06c2Nh'
-    'bGUoLjcpO29wYWNpdHk6Ljl9MTAwJXt0cmFuc2Zvcm06c2NhbGUoMS44KTtvcGFjaXR5OjB9fS5uYXYgLmJyYW5kLXRleHR7d2hp'
-    'dGUtc3BhY2U6bm93cmFwfUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5uYXYsLm5hdjo6YWZ0ZXIsLm5h'
-    'diAuYnJhbmQ6OmJlZm9yZSwubmF2IC5icmFuZC10ZXh0LC5ib3R0b20tbmF2LC5ib3R0b20tbmF2OjpiZWZvcmUsLmJvdHRvbS1u'
-    'YXY6OmFmdGVyLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwuYm90dG9tLW5hdiBhIHN2Z3thbmlt'
-    'YXRpb246bm9uZSAhaW1wb3J0YW50fX0nKSwgKCd4dF9mZ2xhc3MnLCAn2LnYp9im2YUg2LLYrNin2KzZiicsICcubmF2e3RvcDo4'
-    'cHg7bWFyZ2luOjhweCAxMnB4IDA7cGFkZGluZzo5cHggMTRweDtib3JkZXI6MXB4IHNvbGlkIHJnYmEoMjU1LDI1NSwyNTUsLjIp'
-    'O2JvcmRlci1yYWRpdXM6MjRweDtiYWNrZ3JvdW5kOnJnYmEoMTIwLDEyMCwxNjAsLjIpOy13ZWJraXQtYmFja2Ryb3AtZmlsdGVy'
-    'OmJsdXIoMjBweCk7YmFja2Ryb3AtZmlsdGVyOmJsdXIoMjBweCk7Ym94LXNoYWRvdzowIDEwcHggMzBweCByZ2JhKDAsMCwwLC4z'
-    'NSksMCAwIDIwcHggcmdiYSg5OSwxMDIsMjQxLC4yNSk7YW5pbWF0aW9uOnhmZyA0cyBlYXNlLWluLW91dCBpbmZpbml0ZX1Aa2V5'
-    'ZnJhbWVzIHhmZ3swJSwxMDAle3RyYW5zZm9ybTp0cmFuc2xhdGVZKDApfTUwJXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgzcHgpfX0u'
-    'bmF2IC5icmFuZC10ZXh0e3doaXRlLXNwYWNlOm5vd3JhcH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsu'
-    'bmF2LC5uYXY6OmFmdGVyLC5uYXYgLmJyYW5kOjpiZWZvcmUsLm5hdiAuYnJhbmQtdGV4dCwuYm90dG9tLW5hdiwuYm90dG9tLW5h'
-    'djo6YmVmb3JlLC5ib3R0b20tbmF2OjphZnRlciwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJv'
-    'dHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19JyksICgneHRfZ2xpbmUnLCAn2K7YtyDZhdiq2YjZh9is'
-    'JywgJy5uYXZ7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3JkZXItYm90dG9tOjA7Ym94LXNoYWRvdzowIDNweCAwIHZhcigtLXBy'
-    'aW1hcnkyKSwwIDEwcHggMjZweCByZ2JhKDk5LDEwMiwyNDEsLjU1KX0ubmF2IC5icmFuZC10ZXh0e3doaXRlLXNwYWNlOm5vd3Jh'
-    'cH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsubmF2LC5uYXY6OmFmdGVyLC5uYXYgLmJyYW5kOjpiZWZv'
-    'cmUsLm5hdiAuYnJhbmQtdGV4dCwuYm90dG9tLW5hdiwuYm90dG9tLW5hdjo6YmVmb3JlLC5ib3R0b20tbmF2OjphZnRlciwuYm90'
-    'dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJvdHRvbS1uYXYgYSBzdmd7YW5pbWF0aW9uOm5vbmUgIWlt'
-    'cG9ydGFudH19JyksICgneHRfdGV4dGdyYWQnLCAn2YbYtSDZhdiq2K3YsdmDJywgJy5uYXZ7YmFja2dyb3VuZDp2YXIoLS1jYXJk'
-    'KTtib3JkZXItYm90dG9tOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpfS5uYXYgLmJyYW5kLXRleHR7d2hpdGUtc3BhY2U6bm93cmFw'
-    'O2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50KDkwZGVnLCM2MzY2ZjEsIzA2YjZkNCwjZWM0ODk5LCM2MzY2ZjEpO2JhY2tncm91'
-    'bmQtc2l6ZTozMDAlIDEwMCU7LXdlYmtpdC1iYWNrZ3JvdW5kLWNsaXA6dGV4dDtiYWNrZ3JvdW5kLWNsaXA6dGV4dDstd2Via2l0'
-    'LXRleHQtZmlsbC1jb2xvcjp0cmFuc3BhcmVudDthbmltYXRpb246eHRnIDRzIGxpbmVhciBpbmZpbml0ZX1Aa2V5ZnJhbWVzIHh0'
-    'Z3t0b3tiYWNrZ3JvdW5kLXBvc2l0aW9uOjMwMCUgMH19QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5h'
-    'diwubmF2OjphZnRlciwubmF2IC5icmFuZDo6YmVmb3JlLC5uYXYgLmJyYW5kLXRleHQsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6'
-    'OmJlZm9yZSwuYm90dG9tLW5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmFmdGVyLC5ib3R0'
-    'b20tbmF2IGEgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fScpLCAoJ3h0X3Nwb3QnLCAn2YPYtNin2YEg2YXYqtit2LHZ'
-    'gycsICcubmF2e2JvcmRlci1ib3R0b206MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDpyYWRpYWwtZ3JhZGllbnQo'
-    'Y2lyY2xlIGF0IDI1JSA1MCUscmdiYSg5OSwxMDIsMjQxLC41NSksdHJhbnNwYXJlbnQgMzUlKSAwIDAvMjAwJSAxMDAlIG5vLXJl'
-    'cGVhdCxsaW5lYXItZ3JhZGllbnQodmFyKC0tY2FyZCksdmFyKC0tY2FyZCkpO2FuaW1hdGlvbjp4c3AgNnMgZWFzZS1pbi1vdXQg'
-    'aW5maW5pdGUgYWx0ZXJuYXRlfUBrZXlmcmFtZXMgeHNwe3Rve2JhY2tncm91bmQtcG9zaXRpb246MTAwJSAwLDAgMH19Lm5hdiAu'
-    'YnJhbmQtdGV4dHt3aGl0ZS1zcGFjZTpub3dyYXB9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7Lm5hdiwu'
-    'bmF2OjphZnRlciwubmF2IC5icmFuZDo6YmVmb3JlLC5uYXYgLmJyYW5kLXRleHQsLmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmJl'
-    'Zm9yZSwuYm90dG9tLW5hdjo6YWZ0ZXIsLmJvdHRvbS1uYXYgYTo6YmVmb3JlLC5ib3R0b20tbmF2IGE6OmFmdGVyLC5ib3R0b20t'
-    'bmF2IGEgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fScpLCAoJ3h0X2Rhc2gnLCAn2YbZitmI2YYg2YXYqtmC2LfYuScs'
-    'ICcubmF2e2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyLWJvdHRvbToycHggZGFzaGVkIHZhcigtLXByaW1hcnkyKTthbmlt'
-    'YXRpb246eGRoIDIuNHMgZWFzZS1pbi1vdXQgaW5maW5pdGV9QGtleWZyYW1lcyB4ZGh7MCUsMTAwJXtib3gtc2hhZG93OjAgNHB4'
-    'IDEycHggcmdiYSg5OSwxMDIsMjQxLC4yKX01MCV7Ym94LXNoYWRvdzowIDZweCAyNnB4IHJnYmEoOTksMTAyLDI0MSwuNil9fS5u'
-    'YXYgLmJyYW5kLXRleHR7d2hpdGUtc3BhY2U6bm93cmFwfUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5u'
-    'YXYsLm5hdjo6YWZ0ZXIsLm5hdiAuYnJhbmQ6OmJlZm9yZSwubmF2IC5icmFuZC10ZXh0LC5ib3R0b20tbmF2LC5ib3R0b20tbmF2'
-    'OjpiZWZvcmUsLmJvdHRvbS1uYXY6OmFmdGVyLC5ib3R0b20tbmF2IGE6OmJlZm9yZSwuYm90dG9tLW5hdiBhOjphZnRlciwuYm90'
-    'dG9tLW5hdiBhIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0nKSwgKCd4dF9jb21ldCcsICfZhdiw2YbYqCcsICcubmF2'
-    'e292ZXJmbG93OmhpZGRlbjtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpO2JvcmRlci1ib3R0b206MXB4IHNvbGlkIHZhcigtLWJvcmRl'
-    'cil9Lm5hdjo6YWZ0ZXJ7Y29udGVudDoiIjtwb3NpdGlvbjphYnNvbHV0ZTtib3R0b206MDtsZWZ0Oi0zNSU7d2lkdGg6MzUlO2hl'
-    'aWdodDoycHg7YmFja2dyb3VuZDpsaW5lYXItZ3JhZGllbnQoOTBkZWcsdHJhbnNwYXJlbnQsdmFyKC0tcHJpbWFyeTIpLCNmZmYp'
-    'O2FuaW1hdGlvbjp4Y20gMi4ycyBsaW5lYXIgaW5maW5pdGV9QGtleWZyYW1lcyB4Y217dG97bGVmdDoxMDAlfX0ubmF2IC5icmFu'
-    'ZC10ZXh0e3doaXRlLXNwYWNlOm5vd3JhcH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsubmF2LC5uYXY6'
-    'OmFmdGVyLC5uYXYgLmJyYW5kOjpiZWZvcmUsLm5hdiAuYnJhbmQtdGV4dCwuYm90dG9tLW5hdiwuYm90dG9tLW5hdjo6YmVmb3Jl'
-    'LC5ib3R0b20tbmF2OjphZnRlciwuYm90dG9tLW5hdiBhOjpiZWZvcmUsLmJvdHRvbS1uYXYgYTo6YWZ0ZXIsLmJvdHRvbS1uYXYg'
-    'YSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19JyldCgoKZGVmIHJlZ2lzdGVyKGFwcCwgZGIsIGdldF9zZXR0aW5nLCBz'
-    'ZXRfc2V0dGluZywgYWRtaW5fcmVxdWlyZWQsIHBhZ2UsIGVzYywgaXNfYWRtaW4sIGN1cnJlbnRfdXNlciwgYXVkaXQ9Tm9uZSwg'
-    'bG9nPU5vbmUpOgogICAgZnJvbSBmbGFzayBpbXBvcnQgcmVxdWVzdCwganNvbmlmeSwgcmVkaXJlY3QsIGZsYXNoLCBSZXNwb25z'
-    'ZQoKICAgIGNhY2hlID0geyJ0IjogMCwgImNzcyI6ICIifQoKICAgIGRlZiBsb2FkX2NmZyhrZXk9Q0ZHX0tFWSk6CiAgICAgICAg'
-    'dHJ5OgogICAgICAgICAgICByZXR1cm4gY2xlYW5fY2ZnKGpzb24ubG9hZHMoZ2V0X3NldHRpbmcoa2V5LCAiIikgb3IgInt9Iikp'
-    'CiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgcmV0dXJuIHt9CgogICAgZGVmIHB1Ymxpc2hlZF9jc3MoKToK'
-    'ICAgICAgICBub3cgPSB0aW1lLnRpbWUoKQogICAgICAgIGlmIG5vdyAtIGNhY2hlWyJ0Il0gPiA1OgogICAgICAgICAgICB0cnk6'
-    'CiAgICAgICAgICAgICAgICBjYWNoZVsiY3NzIl0gPSBidWlsZF9jc3MobG9hZF9jZmcoKSkKICAgICAgICAgICAgZXhjZXB0IEV4'
-    'Y2VwdGlvbjoKICAgICAgICAgICAgICAgIGNhY2hlWyJjc3MiXSA9ICIiCiAgICAgICAgICAgIGNhY2hlWyJ0Il0gPSBub3cKICAg'
-    'ICAgICByZXR1cm4gY2FjaGVbImNzcyJdCgogICAgIyAtLS0tLS0tLS0tINit2YLZhiBDU1Mg2KfZhNmF2YbYtNmI2LEg2YHZiiDZ'
-    'g9mEINi12YHYrdin2KogSFRNTCAtLS0tLS0tLS0tCiAgICBAYXBwLmFmdGVyX3JlcXVlc3QKICAgIGRlZiBfZGVzaWduZXJfaW5q'
-    'ZWN0KHJlc3ApOgogICAgICAgIHRyeToKICAgICAgICAgICAgaWYgcmVzcC5kaXJlY3RfcGFzc3Rocm91Z2ggb3IgcmVzcC5zdGF0'
-    'dXNfY29kZSAhPSAyMDA6CiAgICAgICAgICAgICAgICByZXR1cm4gcmVzcAogICAgICAgICAgICBpZiBub3QgKHJlc3AubWltZXR5'
-    'cGUgb3IgIiIpLnN0YXJ0c3dpdGgoInRleHQvaHRtbCIpOgogICAgICAgICAgICAgICAgcmV0dXJuIHJlc3AKICAgICAgICAgICAg'
-    'Y3NzID0gcHVibGlzaGVkX2NzcygpCiAgICAgICAgICAgIGlmIG5vdCBjc3M6CiAgICAgICAgICAgICAgICByZXR1cm4gcmVzcAog'
-    'ICAgICAgICAgICBib2R5ID0gcmVzcC5nZXRfZGF0YShhc190ZXh0PVRydWUpCiAgICAgICAgICAgIGlmICI8L2hlYWQ+IiBub3Qg'
-    'aW4gYm9keToKICAgICAgICAgICAgICAgIHJldHVybiByZXNwCiAgICAgICAgICAgIGJvZHkgPSBib2R5LnJlcGxhY2UoIjwvaGVh'
-    'ZD4iLCAnPHN0eWxlIGlkPSJkei1wdWJsaXNoZWQiPiVzPC9zdHlsZT48L2hlYWQ+JyAlIGNzcywgMSkKICAgICAgICAgICAgcmVz'
-    'cC5zZXRfZGF0YShib2R5KQogICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgIGlmIGxvZzoKICAgICAgICAgICAg'
-    'ICAgIGxvZy5leGNlcHRpb24oImRlc2lnbmVyIGluamVjdCBmYWlsZWQiKQogICAgICAgIHJldHVybiByZXNwCgogICAgZGVmIHNh'
-    'bWVfb3JpZ2luKCk6CiAgICAgICAgbyA9IHJlcXVlc3QuaGVhZGVycy5nZXQoIk9yaWdpbiIpCiAgICAgICAgcmV0dXJuIChub3Qg'
-    'bykgb3Igby5zcGxpdCgiOi8vIiwgMSlbLTFdID09IHJlcXVlc3QuaG9zdAoKICAgICMgLS0tLS0tLS0tLSBBUEkgLS0tLS0tLS0t'
-    'LQogICAgQGFwcC5yb3V0ZSgiL2FkbWluL2Rlc2lnbmVyL2NzcyIsIG1ldGhvZHM9WyJQT1NUIl0pCiAgICBAYWRtaW5fcmVxdWly'
-    'ZWQKICAgIGRlZiBkZXNpZ25lcl9jc3MoKToKICAgICAgICBpZiBub3Qgc2FtZV9vcmlnaW4oKToKICAgICAgICAgICAgcmV0dXJu'
-    'IGpzb25pZnkob2s9RmFsc2UpLCA0MDMKICAgICAgICBkYXRhID0gcmVxdWVzdC5nZXRfanNvbihzaWxlbnQ9VHJ1ZSkgb3Ige30K'
-    'ICAgICAgICByZXR1cm4ganNvbmlmeShvaz1UcnVlLCBjc3M9YnVpbGRfY3NzKGRhdGEpKQoKICAgIEBhcHAucm91dGUoIi9hZG1p'
-    'bi9kZXNpZ25lci9zYXZlIiwgbWV0aG9kcz1bIlBPU1QiXSkKICAgIEBhZG1pbl9yZXF1aXJlZAogICAgZGVmIGRlc2lnbmVyX3Nh'
-    'dmUoKToKICAgICAgICBpZiBub3Qgc2FtZV9vcmlnaW4oKToKICAgICAgICAgICAgcmV0dXJuIGpzb25pZnkob2s9RmFsc2UsIGVy'
-    'cm9yPSJvcmlnaW4iKSwgNDAzCiAgICAgICAgZGF0YSA9IHJlcXVlc3QuZ2V0X2pzb24oc2lsZW50PVRydWUpIG9yIHt9CiAgICAg'
-    'ICAgY2ZnID0gY2xlYW5fY2ZnKGRhdGEpCiAgICAgICAgb2xkID0gZ2V0X3NldHRpbmcoQ0ZHX0tFWSwgIiIpCiAgICAgICAgaWYg'
-    'b2xkOgogICAgICAgICAgICBzZXRfc2V0dGluZyhQUkVWX0tFWSwgb2xkKQogICAgICAgIHNldF9zZXR0aW5nKENGR19LRVksIGpz'
-    'b24uZHVtcHMoY2ZnLCBlbnN1cmVfYXNjaWk9RmFsc2UpKQogICAgICAgIGNhY2hlWyJ0Il0gPSAwCiAgICAgICAgaWYgYXVkaXQ6'
-    'CiAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgIGF1ZGl0KCJkZXNpZ25lcl9zYXZlIiwgItiq2K3Yr9mK2Ksg2KrYtdmF'
-    '2YrZhSDYp9mE2YXZiNmC2LkiKQogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgcGFzcwogICAg'
-    'ICAgIHJldHVybiBqc29uaWZ5KG9rPVRydWUsIHNhdmVkPWxlbihjZmcpKQoKICAgIEBhcHAucm91dGUoIi9hZG1pbi9kZXNpZ25l'
-    'ci9yZXNldCIsIG1ldGhvZHM9WyJQT1NUIl0pCiAgICBAYWRtaW5fcmVxdWlyZWQKICAgIGRlZiBkZXNpZ25lcl9yZXNldCgpOgog'
-    'ICAgICAgIGlmIG5vdCBzYW1lX29yaWdpbigpOgogICAgICAgICAgICByZXR1cm4ganNvbmlmeShvaz1GYWxzZSksIDQwMwogICAg'
-    'ICAgIG9sZCA9IGdldF9zZXR0aW5nKENGR19LRVksICIiKQogICAgICAgIGlmIG9sZDoKICAgICAgICAgICAgc2V0X3NldHRpbmco'
-    'UFJFVl9LRVksIG9sZCkKICAgICAgICBzZXRfc2V0dGluZyhDRkdfS0VZLCAie30iKQogICAgICAgIGNhY2hlWyJ0Il0gPSAwCiAg'
-    'ICAgICAgcmV0dXJuIGpzb25pZnkob2s9VHJ1ZSkKCiAgICBAYXBwLnJvdXRlKCIvYWRtaW4vZGVzaWduZXIvdW5kbyIsIG1ldGhv'
-    'ZHM9WyJQT1NUIl0pCiAgICBAYWRtaW5fcmVxdWlyZWQKICAgIGRlZiBkZXNpZ25lcl91bmRvKCk6CiAgICAgICAgaWYgbm90IHNh'
-    'bWVfb3JpZ2luKCk6CiAgICAgICAgICAgIHJldHVybiBqc29uaWZ5KG9rPUZhbHNlKSwgNDAzCiAgICAgICAgcHJldiA9IGdldF9z'
-    'ZXR0aW5nKFBSRVZfS0VZLCAiIikKICAgICAgICBpZiBub3QgcHJldjoKICAgICAgICAgICAgcmV0dXJuIGpzb25pZnkob2s9RmFs'
-    'c2UsIGVycm9yPSJub19wcmV2IikKICAgICAgICBjdXIgPSBnZXRfc2V0dGluZyhDRkdfS0VZLCAiIikKICAgICAgICBzZXRfc2V0'
-    'dGluZyhDRkdfS0VZLCBwcmV2KQogICAgICAgIHNldF9zZXR0aW5nKFBSRVZfS0VZLCBjdXIpCiAgICAgICAgY2FjaGVbInQiXSA9'
-    'IDAKICAgICAgICByZXR1cm4ganNvbmlmeShvaz1UcnVlKQoKICAgICMgLS0tLS0tLS0tLSDYp9mE2LXZgdit2KkgLS0tLS0tLS0t'
-    'LQogICAgTEFCRUxTID0gWwogICAgICAgICgicHJpbWFyeSIsICLYp9mE2YTZiNmGINin2YTYsdim2YrYs9mKIiksICgicHJpbWFy'
-    'eTIiLCAi2KfZhNmE2YjZhiDYp9mE2KvYp9mG2YjZiiIpLAogICAgICAgICgiZzEiLCAi2KrYr9ix2KwgMSIpLCAoImcyIiwgItiq'
-    '2K/YsdisIDIiKSwgKCJnMyIsICLYqtiv2LHYrCAzIiksCiAgICAgICAgKCJiZyIsICLYp9mE2K7ZhNmB2YrYqSIpLCAoImJnMiIs'
-    'ICLYrtmE2YHZitipINir2KfZhtmK2KkiKSwgKCJjYXJkIiwgItin2YTYqNi32KfZgtin2KoiKSwgKCJjYXJkMiIsICLYqNi32KfZ'
-    'gtin2KogMiIpLAogICAgICAgICgiYm9yZGVyIiwgItin2YTYrdiv2YjYryIpLCAoInRleHQiLCAi2KfZhNmG2LUiKSwgKCJtdXRl'
-    'ZCIsICLZhti1INiu2KfZgdiqIiksCiAgICAgICAgKCJzdWNjZXNzIiwgItmG2KzYp9itIiksICgiZGFuZ2VyIiwgItiu2LfYsSIp'
-    'LCAoIndhcm4iLCAi2KrZhtio2YrZhyIpLAogICAgXQogICAgUEFHRVMgPSBbKCIvIiwgItin2YTYsdim2YrYs9mK2KkiKSwgKCIv'
-    'c3RvcmUiLCAi2KfZhNmF2KrYrNixIiksICgiL3Byb2ZpbGUiLCAi2K3Ys9in2KjZiiIpLCAoIi9zdXBwb3J0IiwgItin2YTYr9i5'
-    '2YUiKV0KCiAgICBAYXBwLnJvdXRlKCIvYWRtaW4vZGVzaWduZXIiKQogICAgQGFkbWluX3JlcXVpcmVkCiAgICBkZWYgYWRtaW5f'
-    'ZGVzaWduZXIoKToKICAgICAgICBjZmcgPSBsb2FkX2NmZygpCiAgICAgICAgY3VyID0gZGljdChERUZBVUxUUykKICAgICAgICBj'
-    'dXIudXBkYXRlKGNmZykKICAgICAgICByb3dzID0gIiIKICAgICAgICBmb3IgaywgbGFiZWwgaW4gTEFCRUxTOgogICAgICAgICAg'
-    'ICByb3dzICs9ICgKICAgICAgICAgICAgICAgICc8bGFiZWwgc3R5bGU9ImRpc3BsYXk6ZmxleDthbGlnbi1pdGVtczpjZW50ZXI7'
-    'anVzdGlmeS1jb250ZW50OnNwYWNlLWJldHdlZW47Z2FwOjEwcHg7JwogICAgICAgICAgICAgICAgJ2JhY2tncm91bmQ6dmFyKC0t'
-    'YmcyKTtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7Ym9yZGVyLXJhZGl1czoxMnB4O3BhZGRpbmc6OHB4IDEycHgiPicK'
-    'ICAgICAgICAgICAgICAgICc8c3BhbiBzdHlsZT0iZm9udC1zaXplOjEzcHgiPiVzPC9zcGFuPicKICAgICAgICAgICAgICAgICc8'
-    'aW5wdXQgdHlwZT0iY29sb3IiIGRhdGEtaz0iJXMiIHZhbHVlPSIlcyIgc3R5bGU9IndpZHRoOjQ0cHg7aGVpZ2h0OjM0cHg7Ym9y'
-    'ZGVyOjA7YmFja2dyb3VuZDpub25lIj48L2xhYmVsPicKICAgICAgICAgICAgICAgICUgKGxhYmVsLCBrLCBlc2MoY3VyW2tdKSkK'
-    'ICAgICAgICAgICAgKQogICAgICAgIGZvbnRzID0gIiIuam9pbignPG9wdGlvbiB2YWx1ZT0iJXMiJXM+JXM8L29wdGlvbj4nICUg'
-    'KGYsICIgc2VsZWN0ZWQiIGlmIGN1clsiZm9udCJdID09IGYgZWxzZSAiIiwgZikgZm9yIGYgaW4gRk9OVFMpCiAgICAgICAgcGFn'
-    'ZXMgPSAiIi5qb2luKCc8b3B0aW9uIHZhbHVlPSIlcyI+JXM8L29wdGlvbj4nICUgKHAsIG4pIGZvciBwLCBuIGluIFBBR0VTKQog'
-    'ICAgICAgIHByZXNldHNfaHRtbCA9ICIiLmpvaW4oCiAgICAgICAgICAgICc8YnV0dG9uIHR5cGU9ImJ1dHRvbiIgY2xhc3M9ImR6'
-    'LXByZXNldCIgZGF0YS1wPSIlcyIgc3R5bGU9InBhZGRpbmc6MTJweCA2cHg7Ym9yZGVyLXJhZGl1czoxMnB4O2JvcmRlcjoxcHgg'
-    'c29saWQgdmFyKC0tYm9yZGVyKTsnCiAgICAgICAgICAgICdiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCgxMzVkZWcsJXMsJXMs'
-    'JXMpO2NvbG9yOiNmZmY7Zm9udC13ZWlnaHQ6ODAwO2ZvbnQtc2l6ZToxMnB4O3RleHQtc2hhZG93OjAgMXB4IDNweCAjMDAwODtj'
-    'dXJzb3I6cG9pbnRlciI+JXM8L2J1dHRvbj4nCiAgICAgICAgICAgICUgKGVzYyhwaWQpLCB2WyJnMSJdLCB2WyJnMiJdLCB2WyJn'
-    'MyJdLCBlc2ModlsibmFtZSJdKSkgZm9yIHBpZCwgdiBpbiBQUkVTRVRTLml0ZW1zKCkpCiAgICAgICAgbmF2X2h0bWwgPSAnPGJ1'
-    'dHRvbiB0eXBlPSJidXR0b24iIGNsYXNzPSJkei1uYXYiIGRhdGEtbj0ib3JpZyIgc3R5bGU9InBhZGRpbmc6MTJweCA2cHg7Ym9y'
-    'ZGVyLXJhZGl1czoxMnB4O2JvcmRlcjoxcHggc29saWQgdmFyKC0tYm9yZGVyKTtiYWNrZ3JvdW5kOnZhcigtLWJnMik7Y29sb3I6'
-    'dmFyKC0tdGV4dCk7Zm9udC13ZWlnaHQ6ODAwO2ZvbnQtc2l6ZToxMnB4O2N1cnNvcjpwb2ludGVyIj7Yp9mE2KPYtdmE2Yo8L2J1'
-    'dHRvbj4nICsgIiIuam9pbigKICAgICAgICAgICAgJzxidXR0b24gdHlwZT0iYnV0dG9uIiBjbGFzcz0iZHotbmF2IiBkYXRhLW49'
-    'IiVzIiBzdHlsZT0icGFkZGluZzoxMnB4IDZweDtib3JkZXItcmFkaXVzOjEycHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3Jk'
-    'ZXIpO2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Y29sb3I6dmFyKC0tdGV4dCk7Zm9udC13ZWlnaHQ6ODAwO2ZvbnQtc2l6ZToxMnB4'
-    'O2N1cnNvcjpwb2ludGVyIj4lczwvYnV0dG9uPicKICAgICAgICAgICAgJSAoaSwgbikgZm9yIGksIG4sIGMgaW4gTkFWX1NUWUxF'
-    'UykKICAgICAgICB0b3BfaHRtbCA9ICc8YnV0dG9uIHR5cGU9ImJ1dHRvbiIgY2xhc3M9ImR6LXRvcCIgZGF0YS1uPSJvcmlnIiBz'
-    'dHlsZT0icGFkZGluZzoxMnB4IDZweDtib3JkZXItcmFkaXVzOjEycHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2Jh'
-    'Y2tncm91bmQ6dmFyKC0tYmcyKTtjb2xvcjp2YXIoLS10ZXh0KTtmb250LXdlaWdodDo4MDA7Zm9udC1zaXplOjEycHg7Y3Vyc29y'
-    'OnBvaW50ZXIiPtin2YTYo9i12YTZijwvYnV0dG9uPicgKyAiIi5qb2luKAogICAgICAgICAgICAnPGJ1dHRvbiB0eXBlPSJidXR0'
-    'b24iIGNsYXNzPSJkei10b3AiIGRhdGEtbj0iJXMiIHN0eWxlPSJwYWRkaW5nOjEycHggNnB4O2JvcmRlci1yYWRpdXM6MTJweDti'
-    'b3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtjb2xvcjp2YXIoLS10ZXh0KTtmb250'
-    'LXdlaWdodDo4MDA7Zm9udC1zaXplOjEycHg7Y3Vyc29yOnBvaW50ZXIiPiVzPC9idXR0b24+JwogICAgICAgICAgICAlIChpLCBu'
-    'KSBmb3IgaSwgbiwgYyBpbiBUT1BfU1RZTEVTKQogICAgICAgIGlucCA9ICJ3aWR0aDoxMDAlO3BhZGRpbmc6MTFweDtiYWNrZ3Jv'
-    'dW5kOnZhcigtLWJnMik7Y29sb3I6dmFyKC0tdGV4dCk7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JvcmRlci1yYWRp'
-    'dXM6MTBweCIKICAgICAgICBib2R5ID0gJycnPGRpdiBjbGFzcz0iY29udGFpbmVyIiBzdHlsZT0ibWF4LXdpZHRoOjkwMHB4Ij4K'
-    'PGRpdiBjbGFzcz0ic2VjdGlvbi10aXRsZSI+2KfYs9iq2YjYr9mK2Ygg2KfZhNiq2LXZhdmK2YU8L2Rpdj4KPGEgaHJlZj0iL2Fk'
-    'bWluIiBjbGFzcz0iYnRuIGJ0bi1naG9zdCBidG4tc20iIHN0eWxlPSJtYXJnaW4tYm90dG9tOjE0cHgiPtix2KzZiNi5PC9hPgo8'
-    'ZGl2IGNsYXNzPSJjYXJkIiBzdHlsZT0icGFkZGluZzoxMnB4O21hcmdpbi1ib3R0b206MTRweCI+CiAgPGRpdiBzdHlsZT0iZGlz'
-    'cGxheTpmbGV4O2dhcDo4cHg7bWFyZ2luLWJvdHRvbTo4cHgiPgogICAgPHNlbGVjdCBpZD0iZHpQYWdlIiBzdHlsZT0iJShpbnAp'
-    'cyI+JShwYWdlcylzPC9zZWxlY3Q+CiAgICA8YnV0dG9uIGNsYXNzPSJidG4gYnRuLXNtIiBpZD0iZHpSZWxvYWQiIHR5cGU9ImJ1'
-    'dHRvbiI+2KrYrdiv2YrYqzwvYnV0dG9uPgogIDwvZGl2PgogIDxpZnJhbWUgaWQ9ImR6RnJhbWUiIHNyYz0iLyIgc3R5bGU9Indp'
-    'ZHRoOjEwMCUlO2hlaWdodDozNjBweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7Ym9yZGVyLXJhZGl1czoxMnB4O2Jh'
-    'Y2tncm91bmQ6IzAwMCI+PC9pZnJhbWU+CjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIiBzdHlsZT0icGFkZGluZzoxNHB4O21hcmdp'
-    'bi1ib3R0b206MTRweCI+CiAgPGgzIHN0eWxlPSJtYXJnaW4tYm90dG9tOjEwcHgiPtir2YrZhdin2Kog2KzYp9mH2LLYqSAo2YTZ'
-    'hNmF2YjZgti5INmD2KfZhdmEKTwvaDM+CiAgPGRpdiBzdHlsZT0iZGlzcGxheTpncmlkO2dyaWQtdGVtcGxhdGUtY29sdW1uczpy'
-    'ZXBlYXQoYXV0by1maXQsbWlubWF4KDExMHB4LDFmcikpO2dhcDo4cHgiPiUocHJlc2V0c19odG1sKXM8L2Rpdj4KICA8cCBzdHls'
-    'ZT0iZm9udC1zaXplOjExcHg7Y29sb3I6dmFyKC0tbXV0ZWQpO21hcmdpbi10b3A6OHB4Ij7Yp9iu2KrYsSDYq9mK2YXYp9mLINmE'
-    '2KrYsdin2Ycg2YHZiiDYp9mE2YXYudin2YrZhtip2Iwg2KvZhSDYp9i22LrYtyDCq9it2YHYuCDZiNmG2LTYscK7INmE2YrYuNmH'
-    '2LEg2YTZhNis2YXZiti5LjwvcD4KPC9kaXY+CjxkaXYgY2xhc3M9ImNhcmQiIHN0eWxlPSJwYWRkaW5nOjE0cHg7bWFyZ2luLWJv'
-    'dHRvbToxNHB4Ij4KICA8aDMgc3R5bGU9Im1hcmdpbi1ib3R0b206MTBweCI+2KfZhNij2YTZiNin2YY8L2gzPgogIDxkaXYgc3R5'
-    'bGU9ImRpc3BsYXk6Z3JpZDtncmlkLXRlbXBsYXRlLWNvbHVtbnM6cmVwZWF0KGF1dG8tZml0LG1pbm1heCgyMDBweCwxZnIpKTtn'
-    'YXA6OHB4Ij4lKHJvd3MpczwvZGl2PgogIDxwIHN0eWxlPSJmb250LXNpemU6MTFweDtjb2xvcjp2YXIoLS1tdXRlZCk7bWFyZ2lu'
-    'LXRvcDo4cHgiPtij2YTZiNin2YYg2KfZhNiu2YTZgdmK2Kkg2YjYp9mE2YbYtSDYqtmP2LfYqNmO2ZHZgiDYudmE2Ykg2KfZhNir'
-    '2YrZhSDYp9mE2K/Yp9mD2YYg2YHZgti32Iwg2YjYp9mE2KvZitmFINin2YTZgdin2KrYrSDZitio2YLZiSDZg9mF2Kcg2YfZiC48'
-    'L3A+CjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIiBzdHlsZT0icGFkZGluZzoxNHB4O21hcmdpbi1ib3R0b206MTRweCI+CiAgPGgz'
-    'IHN0eWxlPSJtYXJnaW4tYm90dG9tOjEwcHgiPtin2YTYtNix2YrYtyDYp9mE2LPZgdmE2Yo8L2gzPgogIDxkaXYgc3R5bGU9ImRp'
-    'c3BsYXk6Z3JpZDtncmlkLXRlbXBsYXRlLWNvbHVtbnM6cmVwZWF0KGF1dG8tZml0LG1pbm1heCg5MHB4LDFmcikpO2dhcDo4cHgi'
-    'PiUobmF2X2h0bWwpczwvZGl2PgogIDxwIHN0eWxlPSJmb250LXNpemU6MTFweDtjb2xvcjp2YXIoLS1tdXRlZCk7bWFyZ2luLXRv'
-    'cDo4cHgiPtin2K7YqtixINi02YPZhNin2Ysg2YTYqtix2KfZhyDZgdmKINin2YTZhdi52KfZitmG2KnYjCDCq9in2YTYo9i12YTZ'
-    'isK7INmK2LHYrNmR2Lkg2KfZhNi02LHZiti3INin2YTZgtiv2YrZhdiMINir2YUgwqvYrdmB2Lgg2YjZhti02LHCuyDZhNiq2LfY'
-    'qNmK2YLZhyDYudmE2Ykg2KfZhNis2YXZiti5LjwvcD4KPC9kaXY+CjxkaXYgY2xhc3M9ImNhcmQiIHN0eWxlPSJwYWRkaW5nOjE0'
-    'cHg7bWFyZ2luLWJvdHRvbToxNHB4Ij4KICA8aDMgc3R5bGU9Im1hcmdpbi1ib3R0b206MTBweCI+2KfZhNi02LHZiti3INin2YTY'
-    'udmE2YjZijwvaDM+CiAgPGRpdiBzdHlsZT0iZGlzcGxheTpncmlkO2dyaWQtdGVtcGxhdGUtY29sdW1uczpyZXBlYXQoYXV0by1m'
-    'aXQsbWlubWF4KDkwcHgsMWZyKSk7Z2FwOjhweCI+JSh0b3BfaHRtbClzPC9kaXY+CiAgPHAgc3R5bGU9ImZvbnQtc2l6ZToxMXB4'
-    'O2NvbG9yOnZhcigtLW11dGVkKTttYXJnaW4tdG9wOjhweCI+wqvYp9mE2KPYtdmE2YrCuyDZitix2KzZkdi5INin2YTYtNix2YrY'
-    'tyDYp9mE2LnZhNmI2Yog2KfZhNmC2K/ZitmF2Iwg2KvZhSDCq9it2YHYuCDZiNmG2LTYscK7INmE2KrYt9io2YrZgtmHINi52YTZ'
-    'iSDYp9mE2KzZhdmK2LkuPC9wPgo8L2Rpdj4KPGRpdiBjbGFzcz0iY2FyZCIgc3R5bGU9InBhZGRpbmc6MTRweDttYXJnaW4tYm90'
-    'dG9tOjE0cHg7ZGlzcGxheTpncmlkO2dhcDoxMHB4Ij4KICA8aDM+2KfZhNi02YPZhDwvaDM+CiAgPGxhYmVsPtin2LPYqtiv2KfY'
-    'sdipINin2YTYstmI2KfZitinOiA8YiBpZD0iZHpSdiI+JShyYWRpdXMpczwvYj4KICAgIDxpbnB1dCB0eXBlPSJyYW5nZSIgaWQ9'
-    'ImR6UmFkaXVzIiBtaW49IjAiIG1heD0iMzIiIHZhbHVlPSIlKHJudW0pcyIgc3R5bGU9IndpZHRoOjEwMCUlIj48L2xhYmVsPgog'
-    'IDxsYWJlbD7Yp9mE2K7YtyA8c2VsZWN0IGlkPSJkekZvbnQiIHN0eWxlPSIlKGlucClzIj4lKGZvbnRzKXM8L3NlbGVjdD48L2xh'
-    'YmVsPgogIDxsYWJlbD5DU1Mg2YXYrti12LUgKNin2K7YqtmK2KfYsdmK2Iwg2YrZj9i52LHYtiDZgdmKINin2YTZhdi52KfZitmG'
-    '2Kkg2YXYqNin2LTYsdipKQogICAgPHRleHRhcmVhIGlkPSJkekNzcyIgcm93cz0iNSIgc3R5bGU9IiUoaW5wKXM7Zm9udC1mYW1p'
-    'bHk6bW9ub3NwYWNlO2RpcmVjdGlvbjpsdHIiIHBsYWNlaG9sZGVyPSIuY2FyZHtib3gtc2hhZG93OjAgNHB4IDIwcHggIzAwMDZ9'
-    'Ij4lKGNzcylzPC90ZXh0YXJlYT48L2xhYmVsPgo8L2Rpdj4KPGRpdiBjbGFzcz0iY2FyZCIgc3R5bGU9InBhZGRpbmc6MTRweDtk'
-    'aXNwbGF5OmdyaWQ7Z2FwOjEwcHgiPgogIDxkaXYgc3R5bGU9ImRpc3BsYXk6ZmxleDtnYXA6OHB4O2ZsZXgtd3JhcDp3cmFwIj4K'
-    'ICAgIDxidXR0b24gY2xhc3M9ImJ0biIgaWQ9ImR6U2F2ZSIgdHlwZT0iYnV0dG9uIiBzdHlsZT0iZmxleDoxIj7YrdmB2Lgg2YjZ'
-    'hti02LE8L2J1dHRvbj4KICAgIDxidXR0b24gY2xhc3M9ImJ0biBidG4tZ2hvc3QiIGlkPSJkelVuZG8iIHR5cGU9ImJ1dHRvbiIg'
-    'c3R5bGU9ImZsZXg6MSI+2KrYsdin2KzYuSDZhNmE2YbYs9iu2Kkg2KfZhNiz2KfYqNmC2Kk8L2J1dHRvbj4KICAgIDxidXR0b24g'
-    'Y2xhc3M9ImJ0biBidG4tZ2hvc3QiIGlkPSJkelJlc2V0IiB0eXBlPSJidXR0b24iIHN0eWxlPSJmbGV4OjEiPtin2YTYp9mB2KrY'
-    'sdin2LbZijwvYnV0dG9uPgogIDwvZGl2PgogIDxkaXYgc3R5bGU9ImRpc3BsYXk6ZmxleDtnYXA6OHB4O2ZsZXgtd3JhcDp3cmFw'
-    'Ij4KICAgIDxidXR0b24gY2xhc3M9ImJ0biBidG4tZ2hvc3QgYnRuLXNtIiBpZD0iZHpDb3B5IiB0eXBlPSJidXR0b24iIHN0eWxl'
-    'PSJmbGV4OjEiPtmG2LPYriDYp9mE2KXYudiv2KfYr9in2Ko8L2J1dHRvbj4KICAgIDxidXR0b24gY2xhc3M9ImJ0biBidG4tZ2hv'
-    'c3QgYnRuLXNtIiBpZD0iZHpQYXN0ZSIgdHlwZT0iYnV0dG9uIiBzdHlsZT0iZmxleDoxIj7ZhNi12YIg2KXYudiv2KfYr9in2Ko8'
-    'L2J1dHRvbj4KICA8L2Rpdj4KICA8ZGl2IGlkPSJkek1zZyIgc3R5bGU9ImZvbnQtc2l6ZToxM3B4O2NvbG9yOnZhcigtLW11dGVk'
-    'KSI+PC9kaXY+CjwvZGl2Pgo8L2Rpdj4KPHNjcmlwdD4KKGZ1bmN0aW9uKCl7CiAgdmFyIERFRj0lKGRlZnMpcywgc3RhdGU9JShz'
-    'dGF0ZSlzLCBQUkU9JShwcmVzZXRzKXMsIHRtcj1udWxsOwogIHZhciBmcmFtZT1kb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpG'
-    'cmFtZScpLCBtc2c9ZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6TXNnJyk7CiAgZnVuY3Rpb24gc2F5KHQsb2spe21zZy50ZXh0'
-    'Q29udGVudD10O21zZy5zdHlsZS5jb2xvcj1vaz09PWZhbHNlPyd2YXIoLS1kYW5nZXIpJzoob2s/J3ZhcigtLXN1Y2Nlc3MpJzon'
-    'dmFyKC0tbXV0ZWQpJyk7fQogIGZ1bmN0aW9uIGNvbGxlY3QoKXsKICAgIHZhciBvPXt9OwogICAgZG9jdW1lbnQucXVlcnlTZWxl'
-    'Y3RvckFsbCgnW2RhdGEta10nKS5mb3JFYWNoKGZ1bmN0aW9uKGkpe29baS5kYXRhc2V0LmtdPWkudmFsdWU7fSk7CiAgICBvLnJh'
-    'ZGl1cz1kb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpSYWRpdXMnKS52YWx1ZSsncHgnOwogICAgby5mb250PWRvY3VtZW50Lmdl'
-    'dEVsZW1lbnRCeUlkKCdkekZvbnQnKS52YWx1ZTsKICAgIG8uZXh0cmFfY3NzPWRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkekNz'
-    'cycpLnZhbHVlOwogICAgcmV0dXJuIG87CiAgfQogIGZ1bmN0aW9uIGFwcGx5KG8pewogICAgZG9jdW1lbnQucXVlcnlTZWxlY3Rv'
-    'ckFsbCgnW2RhdGEta10nKS5mb3JFYWNoKGZ1bmN0aW9uKGkpe2lmKG9baS5kYXRhc2V0LmtdKWkudmFsdWU9b1tpLmRhdGFzZXQu'
-    'a107fSk7CiAgICBpZihvLnJhZGl1cyl7ZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UmFkaXVzJykudmFsdWU9cGFyc2VJbnQo'
-    'by5yYWRpdXMpO2RvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkelJ2JykudGV4dENvbnRlbnQ9by5yYWRpdXM7fQogICAgaWYoby5m'
-    'b250KWRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkekZvbnQnKS52YWx1ZT1vLmZvbnQ7CiAgICBpZih0eXBlb2Ygby5leHRyYV9j'
-    'c3M9PT0nc3RyaW5nJylkb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpDc3MnKS52YWx1ZT1vLmV4dHJhX2NzczsKICB9CiAgZnVu'
-    'Y3Rpb24gcG9zdCh1cmwsZGF0YSl7cmV0dXJuIGZldGNoKHVybCx7bWV0aG9kOidQT1NUJyxoZWFkZXJzOnsnQ29udGVudC1UeXBl'
-    'JzonYXBwbGljYXRpb24vanNvbid9LGNyZWRlbnRpYWxzOidzYW1lLW9yaWdpbicsYm9keTpKU09OLnN0cmluZ2lmeShkYXRhfHx7'
-    'fSl9KS50aGVuKGZ1bmN0aW9uKHIpe3JldHVybiByLmpzb24oKTt9KTt9CiAgZnVuY3Rpb24gcHJldmlldygpewogICAgY2xlYXJU'
-    'aW1lb3V0KHRtcik7CiAgICB0bXI9c2V0VGltZW91dChmdW5jdGlvbigpewogICAgICBwb3N0KCcvYWRtaW4vZGVzaWduZXIvY3Nz'
-    'Jyxjb2xsZWN0KCkpLnRoZW4oZnVuY3Rpb24oail7CiAgICAgICAgaWYoIWoub2spcmV0dXJuOwogICAgICAgIHRyeXsKICAgICAg'
-    'ICAgIHZhciBkPWZyYW1lLmNvbnRlbnREb2N1bWVudCwgcz1kLmdldEVsZW1lbnRCeUlkKCdkei1saXZlJyk7CiAgICAgICAgICBp'
-    'Zighcyl7cz1kLmNyZWF0ZUVsZW1lbnQoJ3N0eWxlJyk7cy5pZD0nZHotbGl2ZSc7ZC5oZWFkLmFwcGVuZENoaWxkKHMpO30KICAg'
-    'ICAgICAgIHMudGV4dENvbnRlbnQ9ai5jc3M7CiAgICAgICAgfWNhdGNoKGUpe3NheSgn2KrYudiw2ZHYsdiqINin2YTZhdi52KfZ'
-    'itmG2Kkg2KfZhNit2YrYqdiMINin2LbYuti3INiq2K3Yr9mK2KsnLGZhbHNlKTt9CiAgICAgIH0pOwogICAgfSwyNTApOwogIH0K'
-    'ICBkb2N1bWVudC5xdWVyeVNlbGVjdG9yQWxsKCdbZGF0YS1rXScpLmZvckVhY2goZnVuY3Rpb24oaSl7aS5hZGRFdmVudExpc3Rl'
-    'bmVyKCdpbnB1dCcscHJldmlldyk7fSk7CiAgZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UmFkaXVzJykuYWRkRXZlbnRMaXN0'
-    'ZW5lcignaW5wdXQnLGZ1bmN0aW9uKCl7ZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UnYnKS50ZXh0Q29udGVudD10aGlzLnZh'
-    'bHVlKydweCc7cHJldmlldygpO30pOwogIGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkekZvbnQnKS5hZGRFdmVudExpc3RlbmVy'
-    'KCdjaGFuZ2UnLHByZXZpZXcpOwogIGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkekNzcycpLmFkZEV2ZW50TGlzdGVuZXIoJ2lu'
-    'cHV0JyxwcmV2aWV3KTsKICBmcmFtZS5hZGRFdmVudExpc3RlbmVyKCdsb2FkJyxwcmV2aWV3KTsKICBkb2N1bWVudC5xdWVyeVNl'
-    'bGVjdG9yQWxsKCcuZHotcHJlc2V0JykuZm9yRWFjaChmdW5jdGlvbihiKXtiLmFkZEV2ZW50TGlzdGVuZXIoJ2NsaWNrJyxmdW5j'
-    'dGlvbigpe3ZhciBwPVBSRVt0aGlzLmRhdGFzZXQucF07aWYoIXApcmV0dXJuO2FwcGx5KHApO3ByZXZpZXcoKTtzYXkoJ9iq2YUg'
-    '2KfYrtiq2YrYp9ixINir2YrZhSDCqycrcC5uYW1lKyfCuyDigJQg2KfYtti62Lcg2K3Zgdi4INmI2YbYtNixINmE2KrYt9io2YrZ'
-    'gtmHINi52YTZiSDYp9mE2YXZiNmC2LknLHRydWUpO30pO30pOwogIHZhciBOQVZTPSUobmF2cylzOwogIGZ1bmN0aW9uIHJtTmF2'
-    'KHYpe3ZhciBhPXYuaW5kZXhPZignLypOQVYqLycpLGI9di5pbmRleE9mKCcvKkVORE5BViovJyk7aWYoYTwwfHxiPGEpcmV0dXJu'
-    'IHY7cmV0dXJuICh2LnNsaWNlKDAsYSkrdi5zbGljZShiKzEwKSkudHJpbSgpO30KICBkb2N1bWVudC5xdWVyeVNlbGVjdG9yQWxs'
-    'KCcuZHotbmF2JykuZm9yRWFjaChmdW5jdGlvbihidG4pe2J0bi5hZGRFdmVudExpc3RlbmVyKCdjbGljaycsZnVuY3Rpb24oKXsK'
-    'ICAgIHZhciB0YT1kb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpDc3MnKSwgaWQ9dGhpcy5kYXRhc2V0Lm4sIGJhc2U9cm1OYXYo'
-    'dGEudmFsdWUpLCBjc3M9aWQ9PT0nb3JpZyc/Jyc6TkFWU1tpZF07CiAgICB0YS52YWx1ZT0oYmFzZSsoY3NzP1N0cmluZy5mcm9t'
-    'Q2hhckNvZGUoMTApKycvKk5BViovJytjc3MrJy8qRU5ETkFWKi8nOicnKSkudHJpbSgpOwogICAgdGEuZGlzcGF0Y2hFdmVudChu'
-    'ZXcgRXZlbnQoJ2lucHV0JykpOwogICAgc2F5KGlkPT09J29yaWcnPyfYsdis2Lkg2KfZhNi02LHZiti3INin2YTYo9i12YTZiiDZ'
-    'gdmKINin2YTZhdi52KfZitmG2KnYjCDYp9i22LrYtyDYrdmB2Lgg2YjZhti02LEnOifYqtmFINin2K7YqtmK2KfYsSDYp9mE2LTY'
-    'sdmK2LfYjCDYp9i22LrYtyDYrdmB2Lgg2YjZhti02LEg2YTYqti32KjZitmC2YcnLHRydWUpOwogIH0pO30pOwogIHZhciBUT1BT'
-    'PSUodG9wcylzOwogIGZ1bmN0aW9uIHJtVG9wKHYpe3ZhciBhPXYuaW5kZXhPZignLypUT1AqLycpLGI9di5pbmRleE9mKCcvKkVO'
-    'RFRPUCovJyk7aWYoYTwwfHxiPGEpcmV0dXJuIHY7cmV0dXJuICh2LnNsaWNlKDAsYSkrdi5zbGljZShiKzEwKSkudHJpbSgpO30K'
-    'ICBkb2N1bWVudC5xdWVyeVNlbGVjdG9yQWxsKCcuZHotdG9wJykuZm9yRWFjaChmdW5jdGlvbihidG4pe2J0bi5hZGRFdmVudExp'
-    'c3RlbmVyKCdjbGljaycsZnVuY3Rpb24oKXsKICAgIHZhciB0YT1kb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpDc3MnKSwgaWQ9'
-    'dGhpcy5kYXRhc2V0Lm4sIGJhc2U9cm1Ub3AodGEudmFsdWUpLCBjc3M9aWQ9PT0nb3JpZyc/Jyc6VE9QU1tpZF07CiAgICB0YS52'
-    'YWx1ZT0oYmFzZSsoY3NzP1N0cmluZy5mcm9tQ2hhckNvZGUoMTApKycvKlRPUCovJytjc3MrJy8qRU5EVE9QKi8nOicnKSkudHJp'
-    'bSgpOwogICAgdGEuZGlzcGF0Y2hFdmVudChuZXcgRXZlbnQoJ2lucHV0JykpOwogICAgc2F5KGlkPT09J29yaWcnPyfYsdis2Lkg'
-    '2KfZhNi02LHZiti3INin2YTYudmE2YjZiiDYp9mE2KPYtdmE2Yog2YHZiiDYp9mE2YXYudin2YrZhtip2Iwg2KfYtti62Lcg2K3Z'
-    'gdi4INmI2YbYtNixJzon2KrZhSDYp9iu2KrZitin2LEg2KfZhNi02LHZiti3INin2YTYudmE2YjZitiMINin2LbYuti3INit2YHY'
-    'uCDZiNmG2LTYsSDZhNiq2LfYqNmK2YLZhycsdHJ1ZSk7CiAgfSk7fSk7CiAgZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UGFn'
-    'ZScpLmFkZEV2ZW50TGlzdGVuZXIoJ2NoYW5nZScsZnVuY3Rpb24oKXtmcmFtZS5zcmM9dGhpcy52YWx1ZTt9KTsKICBkb2N1bWVu'
-    'dC5nZXRFbGVtZW50QnlJZCgnZHpSZWxvYWQnKS5hZGRFdmVudExpc3RlbmVyKCdjbGljaycsZnVuY3Rpb24oKXtmcmFtZS5jb250'
-    'ZW50V2luZG93LmxvY2F0aW9uLnJlbG9hZCgpO30pOwogIGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkelNhdmUnKS5hZGRFdmVu'
-    'dExpc3RlbmVyKCdjbGljaycsZnVuY3Rpb24oKXsKICAgIHBvc3QoJy9hZG1pbi9kZXNpZ25lci9zYXZlJyxjb2xsZWN0KCkpLnRo'
-    'ZW4oZnVuY3Rpb24oail7c2F5KGoub2s/J9iq2YUg2KfZhNit2YHYuCDZiNin2YTZhti02LEg4pyFJzon2YHYtNmEINin2YTYrdmB'
-    '2LgnLCEhai5vayk7fSkuY2F0Y2goZnVuY3Rpb24oKXtzYXkoJ9mB2LTZhCDYp9mE2KfYqti12KfZhCcsZmFsc2UpO30pOwogIH0p'
-    'OwogIGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkelVuZG8nKS5hZGRFdmVudExpc3RlbmVyKCdjbGljaycsZnVuY3Rpb24oKXsK'
-    'ICAgIHBvc3QoJy9hZG1pbi9kZXNpZ25lci91bmRvJykudGhlbihmdW5jdGlvbihqKXtpZihqLm9rKXtzYXkoJ9iq2YXYqiDYp9mE'
-    '2LnZiNiv2Kkg2YTZhNmG2LPYrtipINin2YTYs9in2KjZgtip2Iwg2K3Yr9mR2Ksg2KfZhNi12YHYrdipJyx0cnVlKTt9ZWxzZXtz'
-    'YXkoJ9mE2Kcg2KrZiNis2K8g2YbYs9iu2Kkg2LPYp9io2YLYqScsZmFsc2UpO319KTsKICB9KTsKICBkb2N1bWVudC5nZXRFbGVt'
-    'ZW50QnlJZCgnZHpSZXNldCcpLmFkZEV2ZW50TGlzdGVuZXIoJ2NsaWNrJyxmdW5jdGlvbigpewogICAgaWYoIWNvbmZpcm0oJ9il'
-    '2LHYrNin2Lkg2KfZhNiq2LXZhdmK2YUg2KfZhNin2YHYqtix2KfYttmKINmE2YTYrNmF2YrYudifJykpcmV0dXJuOwogICAgcG9z'
-    'dCgnL2FkbWluL2Rlc2lnbmVyL3Jlc2V0JykudGhlbihmdW5jdGlvbihqKXtpZihqLm9rKXthcHBseShERUYpO3NheSgn2KrZhSDY'
-    'p9mE2LHYrNmI2Lkg2YTZhNin2YHYqtix2KfYttmKJyx0cnVlKTtmcmFtZS5jb250ZW50V2luZG93LmxvY2F0aW9uLnJlbG9hZCgp'
-    'O319KTsKICB9KTsKICBkb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpDb3B5JykuYWRkRXZlbnRMaXN0ZW5lcignY2xpY2snLGZ1'
-    'bmN0aW9uKCl7CiAgICB2YXIgdD1KU09OLnN0cmluZ2lmeShjb2xsZWN0KCkpOwogICAgKG5hdmlnYXRvci5jbGlwYm9hcmQ/bmF2'
-    'aWdhdG9yLmNsaXBib2FyZC53cml0ZVRleHQodCk6UHJvbWlzZS5yZWplY3QoKSkudGhlbihmdW5jdGlvbigpe3NheSgn2KrZhSDY'
-    'p9mE2YbYs9iuJyx0cnVlKTt9KS5jYXRjaChmdW5jdGlvbigpe3Byb21wdCgn2KfZhtiz2K4g2KfZhNil2LnYr9in2K/Yp9iqOics'
-    'dCk7fSk7CiAgfSk7CiAgZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UGFzdGUnKS5hZGRFdmVudExpc3RlbmVyKCdjbGljaycs'
-    'ZnVuY3Rpb24oKXsKICAgIHZhciB0PXByb21wdCgn2KfZhNi12YIg2KfZhNil2LnYr9in2K/Yp9iqINmH2YbYpzonKTsgaWYoIXQp'
-    'cmV0dXJuOwogICAgdHJ5e2FwcGx5KEpTT04ucGFyc2UodCkpO3ByZXZpZXcoKTtzYXkoJ9iq2YUg2KfZhNiq2LfYqNmK2YIg2LnZ'
-    'hNmJINin2YTZhdi52KfZitmG2KnYjCDYp9i22LrYtyDYrdmB2Lgg2YTZhNmG2LTYsScsdHJ1ZSk7fWNhdGNoKGUpe3NheSgn2KXY'
-    'udiv2KfYr9in2Kog2LrZitixINi12KfZhNit2KknLGZhbHNlKTt9CiAgfSk7Cn0pKCk7Cjwvc2NyaXB0PicnJyAlIHsKICAgICAg'
-    'ICAgICAgImlucCI6IGlucCwgInBhZ2VzIjogcGFnZXMsICJyb3dzIjogcm93cywgImZvbnRzIjogZm9udHMsICJwcmVzZXRzX2h0'
-    'bWwiOiBwcmVzZXRzX2h0bWwsCiAgICAgICAgICAgICJwcmVzZXRzIjoganNvbi5kdW1wcyhQUkVTRVRTLCBlbnN1cmVfYXNjaWk9'
-    'RmFsc2UpLnJlcGxhY2UoIjwiLCAiXFx1MDAzYyIpLAogICAgICAgICAgICAicmFkaXVzIjogZXNjKGN1clsicmFkaXVzIl0pLCAi'
-    'cm51bSI6IGludChjdXJbInJhZGl1cyJdLnJlcGxhY2UoInB4IiwgIiIpKSwKICAgICAgICAgICAgImNzcyI6IGVzYyhjdXJbImV4'
-    'dHJhX2NzcyJdKSwKICAgICAgICAgICAgIm5hdl9odG1sIjogbmF2X2h0bWwsCiAgICAgICAgICAgICJ0b3BfaHRtbCI6IHRvcF9o'
-    'dG1sLAogICAgICAgICAgICAidG9wcyI6IGpzb24uZHVtcHMoe2k6IGMgZm9yIGksIG4sIGMgaW4gVE9QX1NUWUxFU30sIGVuc3Vy'
-    'ZV9hc2NpaT1GYWxzZSkucmVwbGFjZSgiPCIsICJcdTAwM2MiKSwKICAgICAgICAgICAgIm5hdnMiOiBqc29uLmR1bXBzKHtpOiBj'
-    'IGZvciBpLCBuLCBjIGluIE5BVl9TVFlMRVN9LCBlbnN1cmVfYXNjaWk9RmFsc2UpLnJlcGxhY2UoIjwiLCAiXHUwMDNjIiksCiAg'
-    'ICAgICAgICAgICJkZWZzIjoganNvbi5kdW1wcyhERUZBVUxUUywgZW5zdXJlX2FzY2lpPUZhbHNlKS5yZXBsYWNlKCI8IiwgIlxc'
-    'dTAwM2MiKSwKICAgICAgICAgICAgInN0YXRlIjoganNvbi5kdW1wcyhjZmcsIGVuc3VyZV9hc2NpaT1GYWxzZSkucmVwbGFjZSgi'
-    'PCIsICJcXHUwMDNjIiksCiAgICAgICAgfQogICAgICAgIHJldHVybiBwYWdlKCJhZG1pbl9kZXNpZ25lciIsIGJvZHk9Ym9keSkK'
-    'CiAgICBpZiBsb2c6CiAgICAgICAgbG9nLmluZm8oImRlc2lnbmVyX2V4dDog2KrZhSDYqtiz2KzZitmEINin2LPYqtmI2K/ZitmI'
-    'INin2YTYqti12YXZitmFIikKCiMgTkFWQ0xFQU4KCiMgTkFWQUREMQoKIyBOQVZXT1cKCiMgTkFWV09XMgoKIyBOQVZXQVZFCgoj'
-    'IE5BVldBVkU2Cg=='
+    'ZS1zcGFjZTpub3dyYXA7bGluZS1oZWlnaHQ6MS4yfS5ib3R0b20tbmF2IGEgc3Zne2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFudDt2'
+    'aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudH0uYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7'
+    'YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH0uYm90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6MTJweDtib3R0b206Y2FsYygxMHB4'
+    'ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pKTtoZWlnaHQ6NjRweDtwYWRkaW5nOjAgNHB4O2JvcmRlcjoxcHggc29saWQg'
+    'dmFyKC0tYm9yZGVyKTtib3JkZXItcmFkaXVzOjI0cHg7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3gtc2hhZG93OjAgMTBweCAy'
+    'NnB4IHJnYmEoMCwwLDAsLjM1KTtvdmVyZmxvdzp2aXNpYmxlfS5ib3R0b20tbmF2IGF7Ym9yZGVyLXJhZGl1czoxOHB4ICFpbXBv'
+    'cnRhbnQ7Y29sb3I6dmFyKC0tbXV0ZWQpfS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKX0uYm90dG9t'
+    'LW5hdiBhLmFjdGl2ZSBzdmd7Ym94LXNpemluZzpjb250ZW50LWJveDt3aWR0aDoyMnB4O2hlaWdodDoyMnB4O3BhZGRpbmc6OXB4'
+    'O2JvcmRlci1yYWRpdXM6NTAlO2NvbG9yOiNmZmY7YmFja2dyb3VuZDp2YXIoLS1ncmFkaWVudCx2YXIoLS1wcmltYXJ5KSk7Ym9y'
+    'ZGVyOjVweCBzb2xpZCB2YXIoLS1iZyk7Ym94LXNoYWRvdzowIDZweCAxNnB4IHJnYmEoOTksMTAyLDI0MSwuNSk7dHJhbnNmb3Jt'
+    'OnRyYW5zbGF0ZVkoLTE2cHgpICFpbXBvcnRhbnQ7ZmlsdGVyOm5vbmV9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Bhbntmb250LXdl'
+    'aWdodDo5MDB9Ym9keXtwYWRkaW5nLWJvdHRvbToxMDhweH0nKSwgKCdudl9nbGFzcycsICfYstis2KfYrCcsICIuYm90dG9tLW5h'
+    'diBhe3Bvc2l0aW9uOnJlbGF0aXZlO3otaW5kZXg6MTttaW4td2lkdGg6MDtmb250LXdlaWdodDo3MDA7Zm9udC1zaXplOm1pbigx'
+    'MC41cHgsMi43dncpO2JhY2tncm91bmQ6dHJhbnNwYXJlbnQ7LXdlYmtpdC10YXAtaGlnaGxpZ2h0LWNvbG9yOnRyYW5zcGFyZW50'
+    'fS5ib3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7'
+    'b3BhY2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwO2xpbmUtaGVpZ2h0OjEuMn0uYm90dG9tLW5hdiBhIHN2Z3tk'
+    'aXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnR9'
+    'LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9LmJvdHRvbS1uYXZ7bGVmdDoxMnB4O3Jp'
+    'Z2h0OjEycHg7Ym90dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFyZWEtaW5zZXQtYm90dG9tKSk7aGVpZ2h0OjY2cHg7cGFkZGlu'
+    'ZzowIDZweDtnYXA6NHB4O2JvcmRlcjoxcHggc29saWQgcmdiYSgyNTUsMjU1LDI1NSwuMjIpO2JvcmRlci1yYWRpdXM6MjZweDti'
+    'YWNrZ3JvdW5kOnJnYmEoMjAsMjYsNDMsLjYyKSAhaW1wb3J0YW50Oy13ZWJraXQtYmFja2Ryb3AtZmlsdGVyOmJsdXIoMThweCkg'
+    'c2F0dXJhdGUoMS42KTtiYWNrZHJvcC1maWx0ZXI6Ymx1cigxOHB4KSBzYXR1cmF0ZSgxLjYpO2JveC1zaGFkb3c6MCAxMnB4IDMw'
+    'cHggcmdiYSgwLDAsMCwuMyk7b3ZlcmZsb3c6aGlkZGVufVtkYXRhLXRoZW1lPSdsaWdodCddIC5ib3R0b20tbmF2e2JhY2tncm91'
+    'bmQ6cmdiYSgyNTUsMjU1LDI1NSwuNzIpICFpbXBvcnRhbnQ7Ym9yZGVyLWNvbG9yOnJnYmEoMCwwLDAsLjA4KX0uYm90dG9tLW5h'
+    'diBhe2hlaWdodDo1MnB4O2JvcmRlci1yYWRpdXM6MjBweCAhaW1wb3J0YW50O2NvbG9yOiNjOWQxZWE7Ym9yZGVyOjFweCBzb2xp'
+    'ZCB0cmFuc3BhcmVudH1bZGF0YS10aGVtZT0nbGlnaHQnXSAuYm90dG9tLW5hdiBhe2NvbG9yOiM0NzUwNmJ9LmJvdHRvbS1uYXYg'
+    'YS5hY3RpdmV7Y29sb3I6I2ZmZjtiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCgxODBkZWcscmdiYSgyNTUsMjU1LDI1NSwuMjgp'
+    'LHJnYmEoMjU1LDI1NSwyNTUsLjA4KSkgIWltcG9ydGFudDtib3JkZXItY29sb3I6cmdiYSgyNTUsMjU1LDI1NSwuMyk7Ym94LXNo'
+    'YWRvdzppbnNldCAwIDFweCAwIHJnYmEoMjU1LDI1NSwyNTUsLjQ1KX1bZGF0YS10aGVtZT0nbGlnaHQnXSAuYm90dG9tLW5hdiBh'
+    'LmFjdGl2ZXtjb2xvcjojMGYxNzMwO2JhY2tncm91bmQ6cmdiYSg5OSwxMDIsMjQxLC4xNikgIWltcG9ydGFudDtib3JkZXItY29s'
+    'b3I6cmdiYSg5OSwxMDIsMjQxLC4zNSl9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne3RyYW5zZm9ybTpub25lICFpbXBvcnRhbnQ7'
+    'ZmlsdGVyOm5vbmV9Ym9keXtwYWRkaW5nLWJvdHRvbToxMDRweH0iKSwgKCdudl9kb3QnLCAn2YbZgti32KknLCAnLmJvdHRvbS1u'
+    'YXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjE7bWluLXdpZHRoOjA7Zm9udC13ZWlnaHQ6NzAwO2ZvbnQtc2l6ZTptaW4o'
+    'MTAuNXB4LDIuN3Z3KTtiYWNrZ3JvdW5kOnRyYW5zcGFyZW50Oy13ZWJraXQtdGFwLWhpZ2hsaWdodC1jb2xvcjp0cmFuc3BhcmVu'
+    'dH0uYm90dG9tLW5hdiBhIHNwYW57ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50'
+    'O29wYWNpdHk6MSAhaW1wb3J0YW50O3doaXRlLXNwYWNlOm5vd3JhcDtsaW5lLWhlaWdodDoxLjJ9LmJvdHRvbS1uYXYgYSBzdmd7'
+    'ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29wYWNpdHk6MSAhaW1wb3J0YW50'
+    'fS5ib3R0b20tbmF2IGEuYWN0aXZlIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50fS5ib3R0b20tbmF2e2hlaWdodDo2MnB4'
+    'O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyLXRvcDoxcHggc29saWQgdmFyKC0tYm9yZGVyKX0uYm90dG9tLW5hdiBhe2Jv'
+    'cmRlci1yYWRpdXM6MCAhaW1wb3J0YW50O2NvbG9yOnZhcigtLW11dGVkKX0uYm90dG9tLW5hdiBhLmFjdGl2ZXtjb2xvcjp2YXIo'
+    'LS1wcmltYXJ5Mil9LmJvdHRvbS1uYXYgYS5hY3RpdmU6OmFmdGVye2NvbnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1dGU7Ym90dG9t'
+    'OjVweDtsZWZ0OjUwJTt3aWR0aDo2cHg7aGVpZ2h0OjZweDttYXJnaW4tbGVmdDotM3B4O2JvcmRlci1yYWRpdXM6NTAlO2JhY2tn'
+    'cm91bmQ6dmFyKC0tcHJpbWFyeTIpO2JveC1zaGFkb3c6MCAwIDhweCB2YXIoLS1wcmltYXJ5Mil9LmJvdHRvbS1uYXYgYS5hY3Rp'
+    'dmUgc3Zne3RyYW5zZm9ybTpub25lICFpbXBvcnRhbnQ7ZmlsdGVyOmRyb3Atc2hhZG93KDAgMCA2cHggdmFyKC0tcHJpbWFyeSkp'
+    'fScpLCAoJ252X2lzbGFuZCcsICfYrNiy2YrYsdipINiv2YrZhtin2YXZitmD2YrYqScsICIuYm90dG9tLW5hdiBhe3Bvc2l0aW9u'
+    'OnJlbGF0aXZlO3otaW5kZXg6MTttaW4td2lkdGg6MDtmb250LXdlaWdodDo3MDA7Zm9udC1zaXplOm1pbigxMC41cHgsMi43dncp'
+    'O2JhY2tncm91bmQ6dHJhbnNwYXJlbnQ7LXdlYmtpdC10YXAtaGlnaGxpZ2h0LWNvbG9yOnRyYW5zcGFyZW50fS5ib3R0b20tbmF2'
+    'IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFp'
+    'bXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwO2xpbmUtaGVpZ2h0OjEuMn0uYm90dG9tLW5hdiBhIHN2Z3tkaXNwbGF5OmJsb2Nr'
+    'ICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnR9LmJvdHRvbS1uYXYg'
+    'YS5hY3RpdmUgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9LmJvdHRvbS1uYXZ7bGVmdDoxMnB4O3JpZ2h0OjEycHg7Ym90'
+    'dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFyZWEtaW5zZXQtYm90dG9tKSk7aGVpZ2h0OjY0cHg7cGFkZGluZzowIDZweDtnYXA6'
+    'NHB4O2JvcmRlcjoxcHggc29saWQgcmdiYSgyNTUsMjU1LDI1NSwuMTQpO2JvcmRlci1yYWRpdXM6MzJweDtiYWNrZ3JvdW5kOnJn'
+    'YmEoMTIsMTQsMjQsLjg0KSAhaW1wb3J0YW50Oy13ZWJraXQtYmFja2Ryb3AtZmlsdGVyOmJsdXIoMjBweCkgc2F0dXJhdGUoMS42'
+    'KTtiYWNrZHJvcC1maWx0ZXI6Ymx1cigyMHB4KSBzYXR1cmF0ZSgxLjYpO2JveC1zaGFkb3c6MCAxNHB4IDM0cHggcmdiYSgwLDAs'
+    'MCwuNCk7b3ZlcmZsb3c6aGlkZGVufVtkYXRhLXRoZW1lPSdsaWdodCddIC5ib3R0b20tbmF2e2JhY2tncm91bmQ6cmdiYSgyNTUs'
+    'MjU1LDI1NSwuODgpICFpbXBvcnRhbnQ7Ym9yZGVyLWNvbG9yOnJnYmEoMCwwLDAsLjA4KX0uYm90dG9tLW5hdiBhe2ZsZXg6MTto'
+    'ZWlnaHQ6NTBweDtib3JkZXItcmFkaXVzOjI1cHggIWltcG9ydGFudDtjb2xvcjojYWFiMmNjO3RyYW5zaXRpb246ZmxleCAuNHMg'
+    'Y3ViaWMtYmV6aWVyKC40LDAsLjIsMSksYmFja2dyb3VuZCAuM3MsY29sb3IgLjNzfVtkYXRhLXRoZW1lPSdsaWdodCddIC5ib3R0'
+    'b20tbmF2IGF7Y29sb3I6IzViNjQ4MH0uYm90dG9tLW5hdiBhLmFjdGl2ZXtmbGV4OjIuMjtmbGV4LWRpcmVjdGlvbjpyb3c7Z2Fw'
+    'OjZweDtiYWNrZ3JvdW5kOnZhcigtLWdyYWRpZW50LHZhcigtLXByaW1hcnkpKSAhaW1wb3J0YW50O2NvbG9yOiNmZmYgIWltcG9y'
+    'dGFudDtib3gtc2hhZG93OjAgNnB4IDE4cHggcmdiYSg5OSwxMDIsMjQxLC40NSl9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Bhbntm'
+    'b250LXNpemU6MTJweH0uYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7dHJhbnNmb3JtOm5vbmUgIWltcG9ydGFudDtmaWx0ZXI6bm9u'
+    'ZX1ib2R5e3BhZGRpbmctYm90dG9tOjEwNHB4fSIpLCAoJ252X25lb25iYXInLCAn2YbZitmI2YYg2YXYqtiv2LHYrCcsICcuYm90'
+    'dG9tLW5hdiBhe3Bvc2l0aW9uOnJlbGF0aXZlO3otaW5kZXg6MTttaW4td2lkdGg6MDtmb250LXdlaWdodDo3MDA7Zm9udC1zaXpl'
+    'Om1pbigxMC41cHgsMi43dncpO2JhY2tncm91bmQ6dHJhbnNwYXJlbnQ7LXdlYmtpdC10YXAtaGlnaGxpZ2h0LWNvbG9yOnRyYW5z'
+    'cGFyZW50fS5ib3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBv'
+    'cnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwO2xpbmUtaGVpZ2h0OjEuMn0uYm90dG9tLW5hdiBh'
+    'IHN2Z3tkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBv'
+    'cnRhbnR9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9LmJvdHRvbS1uYXZ7bGVmdDox'
+    'MnB4O3JpZ2h0OjEycHg7Ym90dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFyZWEtaW5zZXQtYm90dG9tKSk7aGVpZ2h0OjY2cHg7'
+    'cGFkZGluZzowIDZweDtib3JkZXI6MnB4IHNvbGlkIHRyYW5zcGFyZW50O2JvcmRlci1yYWRpdXM6MjZweDtiYWNrZ3JvdW5kOmxp'
+    'bmVhci1ncmFkaWVudCh2YXIoLS1jYXJkKSx2YXIoLS1jYXJkKSkgcGFkZGluZy1ib3gsdmFyKC0tZ3JhZGllbnQsbGluZWFyLWdy'
+    'YWRpZW50KDEzNWRlZywjNjM2NmYxLCMwNmI2ZDQpKSBib3JkZXItYm94ICFpbXBvcnRhbnQ7Ym94LXNoYWRvdzowIDAgMjJweCBy'
+    'Z2JhKDk5LDEwMiwyNDEsLjMpLDAgMTBweCAyNnB4IHJnYmEoMCwwLDAsLjM1KTtvdmVyZmxvdzpoaWRkZW59LmJvdHRvbS1uYXYg'
+    'YXtib3JkZXItcmFkaXVzOjE4cHggIWltcG9ydGFudDtjb2xvcjp2YXIoLS1tdXRlZCl9LmJvdHRvbS1uYXYgYS5hY3RpdmV7Y29s'
+    'b3I6dmFyKC0tcHJpbWFyeTIpfS5ib3R0b20tbmF2IGEuYWN0aXZlOjphZnRlcntjb250ZW50OiIiO3Bvc2l0aW9uOmFic29sdXRl'
+    'O2JvdHRvbTo1cHg7bGVmdDo1MCU7d2lkdGg6MjJweDtoZWlnaHQ6M3B4O21hcmdpbi1sZWZ0Oi0xMXB4O2JvcmRlci1yYWRpdXM6'
+    'M3B4O2JhY2tncm91bmQ6dmFyKC0tZ3JhZGllbnQsdmFyKC0tcHJpbWFyeTIpKTtib3gtc2hhZG93OjAgMCAxMHB4IHZhcigtLXBy'
+    'aW1hcnkpfS5ib3R0b20tbmF2IGEuYWN0aXZlIHN2Z3t0cmFuc2Zvcm06bm9uZSAhaW1wb3J0YW50O2ZpbHRlcjpkcm9wLXNoYWRv'
+    'dygwIDAgN3B4IHZhcigtLXByaW1hcnkpKX1ib2R5e3BhZGRpbmctYm90dG9tOjEwNHB4fScpLCAoJ252X3NvZnQnLCAn2YbYp9i5'
+    '2YUg2LrYp9im2LEnLCAnLmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjE7bWluLXdpZHRoOjA7Zm9udC13'
+    'ZWlnaHQ6NzAwO2ZvbnQtc2l6ZTptaW4oMTAuNXB4LDIuN3Z3KTtiYWNrZ3JvdW5kOnRyYW5zcGFyZW50Oy13ZWJraXQtdGFwLWhp'
+    'Z2hsaWdodC1jb2xvcjp0cmFuc3BhcmVudH0uYm90dG9tLW5hdiBhIHNwYW57ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2li'
+    'aWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29wYWNpdHk6MSAhaW1wb3J0YW50O3doaXRlLXNwYWNlOm5vd3JhcDtsaW5lLWhlaWdo'
+    'dDoxLjJ9LmJvdHRvbS1uYXYgYSBzdmd7ZGlzcGxheTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0'
+    'YW50O29wYWNpdHk6MSAhaW1wb3J0YW50fS5ib3R0b20tbmF2IGEuYWN0aXZlIHN2Z3thbmltYXRpb246bm9uZSAhaW1wb3J0YW50'
+    'fS5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4O2JvdHRvbTpjYWxjKDEwcHggKyBlbnYoc2FmZS1hcmVhLWluc2V0LWJv'
+    'dHRvbSkpO2hlaWdodDo2NnB4O3BhZGRpbmc6MCA4cHg7Z2FwOjRweDtib3JkZXI6MDtib3JkZXItcmFkaXVzOjI4cHg7YmFja2dy'
+    'b3VuZDp2YXIoLS1jYXJkKTtib3gtc2hhZG93OjhweCA4cHggMThweCByZ2JhKDAsMCwwLC4zNSksLTRweCAtNHB4IDEycHggcmdi'
+    'YSgyNTUsMjU1LDI1NSwuMDQpO292ZXJmbG93OmhpZGRlbn0uYm90dG9tLW5hdiBhe2hlaWdodDo1MnB4O2JvcmRlci1yYWRpdXM6'
+    'MjBweCAhaW1wb3J0YW50O2NvbG9yOnZhcigtLW11dGVkKX0uYm90dG9tLW5hdiBhLmFjdGl2ZXtjb2xvcjp2YXIoLS1wcmltYXJ5'
+    'Mik7YmFja2dyb3VuZDp2YXIoLS1iZzIpICFpbXBvcnRhbnQ7Ym94LXNoYWRvdzppbnNldCAzcHggM3B4IDhweCByZ2JhKDAsMCww'
+    'LC40NSksaW5zZXQgLTJweCAtMnB4IDZweCByZ2JhKDI1NSwyNTUsMjU1LC4wNSl9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne3Ry'
+    'YW5zZm9ybTpub25lICFpbXBvcnRhbnQ7ZmlsdGVyOmRyb3Atc2hhZG93KDAgMCA1cHggdmFyKC0tcHJpbWFyeSkpfWJvZHl7cGFk'
+    'ZGluZy1ib3R0b206MTA0cHh9JyksICgnbnZfdGludCcsICfYuNmEINmF2YTZiNmGJywgJy5ib3R0b20tbmF2IGF7cG9zaXRpb246'
+    'cmVsYXRpdmU7ei1pbmRleDoxO21pbi13aWR0aDowO2ZvbnQtd2VpZ2h0OjcwMDtmb250LXNpemU6bWluKDEwLjVweCwyLjd2dyk7'
+    'YmFja2dyb3VuZDp0cmFuc3BhcmVudDstd2Via2l0LXRhcC1oaWdobGlnaHQtY29sb3I6dHJhbnNwYXJlbnR9LmJvdHRvbS1uYXYg'
+    'YSBzcGFue2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWlt'
+    'cG9ydGFudDt3aGl0ZS1zcGFjZTpub3dyYXA7bGluZS1oZWlnaHQ6MS4yfS5ib3R0b20tbmF2IGEgc3Zne2Rpc3BsYXk6YmxvY2sg'
+    'IWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudH0uYm90dG9tLW5hdiBh'
+    'LmFjdGl2ZSBzdmd7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH0uYm90dG9tLW5hdntoZWlnaHQ6NjRweDtiYWNrZ3JvdW5kOnZh'
+    'cigtLWNhcmQpO2JvcmRlci10b3A6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7Ym9yZGVyLXJhZGl1czoyMnB4IDIycHggMCAwO2Jv'
+    'eC1zaGFkb3c6MCAtNnB4IDIycHggcmdiYSgwLDAsMCwuMjUpfS5ib3R0b20tbmF2IGF7Ym9yZGVyLXJhZGl1czowICFpbXBvcnRh'
+    'bnQ7Y29sb3I6dmFyKC0tbXV0ZWQpfS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKX0uYm90dG9tLW5h'
+    'diBhLmFjdGl2ZTo6YmVmb3Jle2NvbnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1dGU7bGVmdDo4cHg7cmlnaHQ6OHB4O3RvcDo4cHg7'
+    'Ym90dG9tOjhweDt6LWluZGV4Oi0xO2JvcmRlci1yYWRpdXM6MTZweDtiYWNrZ3JvdW5kOnZhcigtLXByaW1hcnkpO29wYWNpdHk6'
+    'LjI7cG9pbnRlci1ldmVudHM6bm9uZX0uYm90dG9tLW5hdiBhLmFjdGl2ZSBzcGFue2ZvbnQtd2VpZ2h0OjkwMH0uYm90dG9tLW5h'
+    'diBhLmFjdGl2ZSBzdmd7dHJhbnNmb3JtOm5vbmUgIWltcG9ydGFudDtmaWx0ZXI6bm9uZX0nKSwgKCdudl9kb2NrJywgJ9iv2YjZ'
+    'gycsICcuYm90dG9tLW5hdiBhe3Bvc2l0aW9uOnJlbGF0aXZlO3otaW5kZXg6MTttaW4td2lkdGg6MDtmb250LXdlaWdodDo3MDA7'
+    'Zm9udC1zaXplOm1pbigxMC41cHgsMi43dncpO2JhY2tncm91bmQ6dHJhbnNwYXJlbnQ7LXdlYmtpdC10YXAtaGlnaGxpZ2h0LWNv'
+    'bG9yOnRyYW5zcGFyZW50fS5ib3R0b20tbmF2IGEgc3BhbntkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNp'
+    'YmxlICFpbXBvcnRhbnQ7b3BhY2l0eToxICFpbXBvcnRhbnQ7d2hpdGUtc3BhY2U6bm93cmFwO2xpbmUtaGVpZ2h0OjEuMn0uYm90'
+    'dG9tLW5hdiBhIHN2Z3tkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7b3BhY2l0'
+    'eToxICFpbXBvcnRhbnR9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9LmJvdHRvbS1u'
+    'YXZ7bGVmdDoxMnB4O3JpZ2h0OjEycHg7Ym90dG9tOmNhbGMoMTBweCArIGVudihzYWZlLWFyZWEtaW5zZXQtYm90dG9tKSk7aGVp'
+    'Z2h0OjY2cHg7cGFkZGluZzowIDhweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7Ym9yZGVyLXJhZGl1czozMHB4O2Jh'
+    'Y2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRvdzowIDEycHggMzBweCByZ2JhKDAsMCwwLC40KTtvdmVyZmxvdzp2aXNpYmxl'
+    'fS5ib3R0b20tbmF2IGF7Ym9yZGVyLXJhZGl1czoyMHB4ICFpbXBvcnRhbnQ7Y29sb3I6dmFyKC0tbXV0ZWQpfS5ib3R0b20tbmF2'
+    'IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKX0uYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7dHJhbnNmb3JtOnRyYW5zbGF0'
+    'ZVkoLTlweCkgc2NhbGUoMS4zKSAhaW1wb3J0YW50O2ZpbHRlcjpkcm9wLXNoYWRvdygwIDZweCA4cHggcmdiYSgwLDAsMCwuNDUp'
+    'KTt0cmFuc2l0aW9uOnRyYW5zZm9ybSAuM3MgY3ViaWMtYmV6aWVyKC4zNCwxLjU2LC42NCwxKX0uYm90dG9tLW5hdiBhLmFjdGl2'
+    'ZSBzcGFue3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0zcHgpO2ZvbnQtd2VpZ2h0OjkwMH0uYm90dG9tLW5hdiBhLmFjdGl2ZTo6YWZ0'
+    'ZXJ7Y29udGVudDoiIjtwb3NpdGlvbjphYnNvbHV0ZTtib3R0b206NHB4O2xlZnQ6NTAlO3dpZHRoOjVweDtoZWlnaHQ6NXB4O21h'
+    'cmdpbi1sZWZ0Oi0yLjVweDtib3JkZXItcmFkaXVzOjUwJTtiYWNrZ3JvdW5kOnZhcigtLXByaW1hcnkyKTtib3gtc2hhZG93OjAg'
+    'MCA4cHggdmFyKC0tcHJpbWFyeTIpfWJvZHl7cGFkZGluZy1ib3R0b206MTA4cHh9JyksICgnbnZfYnViYmxlJywgJ9mB2YLYp9i5'
+    '2Kkg2YbZiNiq2LQnLCAnLmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjE7bWluLXdpZHRoOjA7Zm9udC13'
+    'ZWlnaHQ6NzAwO2ZvbnQtc2l6ZTptaW4oMTAuNXB4LDIuN3Z3KTtiYWNrZ3JvdW5kOnRyYW5zcGFyZW50Oy13ZWJraXQtdGFwLWhp'
+    'Z2hsaWdodC1jb2xvcjp0cmFuc3BhcmVudDtib3JkZXItcmFkaXVzOjE4cHggIWltcG9ydGFudDtjb2xvcjp2YXIoLS1tdXRlZCl9'
+    'LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtv'
+    'cGFjaXR5OjEgIWltcG9ydGFudDt3aGl0ZS1zcGFjZTpub3dyYXA7bGluZS1oZWlnaHQ6MS4yfS5ib3R0b20tbmF2IGEgc3Zne2Rp'
+    'c3BsYXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudH0u'
+    'Ym90dG9tLW5hdnstLW46MjstLWk6MX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykpey0tbjozfS5ib3R0b20tbmF2Omhh'
+    'cyhhOm50aC1jaGlsZCg0KSl7LS1uOjR9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpKXstLW46NX0uYm90dG9tLW5hdjpo'
+    'YXMoYTpudGgtY2hpbGQoNikpey0tbjo2fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpey0taToyfS5ib3R0'
+    'b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpey0taTozfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3Rp'
+    'dmUpey0taTo0fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1KS5hY3RpdmUpey0taTo1fS5ib3R0b20tbmF2OmhhcyhhOm50'
+    'aC1jaGlsZCg2KS5hY3RpdmUpey0taTo2fS5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4O2JvdHRvbTpjYWxjKDEwcHgg'
+    'KyBlbnYoc2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdodDo2NHB4O3BhZGRpbmc6MCA0cHg7Ym9yZGVyOjA7Ym9yZGVyLXJh'
+    'ZGl1czoyMnB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRvdzowIDEwcHggMjhweCByZ2JhKDAsMCwwLC4zNSk7b3Zl'
+    'cmZsb3c6dmlzaWJsZX0uYm90dG9tLW5hdjo6YmVmb3Jle2NvbnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1dGU7ei1pbmRleDowO3Bv'
+    'aW50ZXItZXZlbnRzOm5vbmU7dG9wOi0yNHB4O3dpZHRoOjU2cHg7aGVpZ2h0OjU2cHg7Ym94LXNpemluZzpib3JkZXItYm94O2Jv'
+    'cmRlci1yYWRpdXM6NTAlO2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyOjZweCBzb2xpZCB2YXIoLS1iZyk7Ym94LXNoYWRv'
+    'dzowIDZweCAxNnB4IHJnYmEoMCwwLDAsLjMpO2luc2V0LWlubGluZS1zdGFydDpjYWxjKCh2YXIoLS1pKSAtIC41KSAqIDEwMCUg'
+    'LyB2YXIoLS1uKSAtIDI4cHgpO3RyYW5zaXRpb246aW5zZXQtaW5saW5lLXN0YXJ0IC41cyBjdWJpYy1iZXppZXIoLjM0LDEuMywu'
+    'NjQsMSk7YW5pbWF0aW9uOm10UG9wIC40NXMgY3ViaWMtYmV6aWVyKC4zNCwxLjU2LC42NCwxKSBib3RofS5ib3R0b20tbmF2Lm10'
+    'LXNsaWRlOjpiZWZvcmV7YW5pbWF0aW9uOm10U2wgLjU1cyBjdWJpYy1iZXppZXIoLjM0LDEuMywuNjQsMSkgYm90aH0uYm90dG9t'
+    'LW5hdjpub3QoOmhhcyhhLmFjdGl2ZSkpOjpiZWZvcmV7ZGlzcGxheTpub25lfUBrZXlmcmFtZXMgbXRQb3B7MCV7dHJhbnNmb3Jt'
+    'OnNjYWxlKDApfTEwMCV7dHJhbnNmb3JtOnNjYWxlKDEpfX1Aa2V5ZnJhbWVzIG10U2x7MCV7aW5zZXQtaW5saW5lLXN0YXJ0OnZh'
+    'cigtLWZyb20pO3RyYW5zZm9ybTp0cmFuc2xhdGVZKDApIHNjYWxlKDEpfTM1JXt0cmFuc2Zvcm06dHJhbnNsYXRlWSgxMnB4KSBz'
+    'Y2FsZSguODYpfTEwMCV7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoMCkgc2NhbGUoMSl9fUBrZXlmcmFtZXMgbXRJY3swJXtvcGFjaXR5'
+    'OjA7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTIwcHgpIHNjYWxlKC40KX0xMDAle29wYWNpdHk6MTt0cmFuc2Zvcm06dHJhbnNsYXRl'
+    'WSgtMjBweCkgc2NhbGUoMSl9fS5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKX0uYm90dG9tLW5hdiBh'
+    'LmFjdGl2ZSBzdmd7Y29sb3I6dmFyKC0tcHJpbWFyeTIpO2ZpbHRlcjpub25lO3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0yMHB4KTth'
+    'bmltYXRpb246bXRJYyAuNHMgLjJzIGN1YmljLWJlemllciguMzQsMS41NiwuNjQsMSkgYm90aCAhaW1wb3J0YW50fS5ib3R0b20t'
+    'bmF2IGEuYWN0aXZlIHNwYW57Zm9udC13ZWlnaHQ6OTAwfWJvZHl7cGFkZGluZy1ib3R0b206MTA4cHh9JyksICgnbnZfYnViYmxl'
+    'X2cnLCAn2YHZgtin2LnYqSDZhdiq2K/Ysdis2KknLCAnLmJvdHRvbS1uYXYgYXtwb3NpdGlvbjpyZWxhdGl2ZTt6LWluZGV4OjE7'
+    'bWluLXdpZHRoOjA7Zm9udC13ZWlnaHQ6NzAwO2ZvbnQtc2l6ZTptaW4oMTAuNXB4LDIuN3Z3KTtiYWNrZ3JvdW5kOnRyYW5zcGFy'
+    'ZW50Oy13ZWJraXQtdGFwLWhpZ2hsaWdodC1jb2xvcjp0cmFuc3BhcmVudDtib3JkZXItcmFkaXVzOjE4cHggIWltcG9ydGFudDtj'
+    'b2xvcjp2YXIoLS1tdXRlZCl9LmJvdHRvbS1uYXYgYSBzcGFue2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZp'
+    'c2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudDt3aGl0ZS1zcGFjZTpub3dyYXA7bGluZS1oZWlnaHQ6MS4yfS5i'
+    'b3R0b20tbmF2IGEgc3Zne2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5OnZpc2libGUgIWltcG9ydGFudDtvcGFj'
+    'aXR5OjEgIWltcG9ydGFudH0uYm90dG9tLW5hdnstLW46MjstLWk6MX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykpey0t'
+    'bjozfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KSl7LS1uOjR9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpKXst'
+    'LW46NX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNikpey0tbjo2fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5h'
+    'Y3RpdmUpey0taToyfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgzKS5hY3RpdmUpey0taTozfS5ib3R0b20tbmF2Omhhcyhh'
+    'Om50aC1jaGlsZCg0KS5hY3RpdmUpey0taTo0fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1KS5hY3RpdmUpey0taTo1fS5i'
+    'b3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KS5hY3RpdmUpey0taTo2fS5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4'
+    'O2JvdHRvbTpjYWxjKDEwcHggKyBlbnYoc2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdodDo2NHB4O3BhZGRpbmc6MCA0cHg7'
+    'Ym9yZGVyOjA7Ym9yZGVyLXJhZGl1czoyMnB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRvdzowIDEwcHggMjhweCBy'
+    'Z2JhKDAsMCwwLC4zNSk7b3ZlcmZsb3c6dmlzaWJsZX0uYm90dG9tLW5hdjo6YmVmb3Jle2NvbnRlbnQ6IiI7cG9zaXRpb246YWJz'
+    'b2x1dGU7ei1pbmRleDowO3BvaW50ZXItZXZlbnRzOm5vbmU7dG9wOi0yNHB4O3dpZHRoOjU2cHg7aGVpZ2h0OjU2cHg7Ym94LXNp'
+    'emluZzpib3JkZXItYm94O2JvcmRlci1yYWRpdXM6NTAlO2JhY2tncm91bmQ6dmFyKC0tZ3JhZGllbnQsdmFyKC0tcHJpbWFyeSkp'
+    'O2JvcmRlcjo2cHggc29saWQgdmFyKC0tYmcpO2JveC1zaGFkb3c6MCA2cHggMTZweCByZ2JhKDAsMCwwLC4zKTtpbnNldC1pbmxp'
+    'bmUtc3RhcnQ6Y2FsYygodmFyKC0taSkgLSAuNSkgKiAxMDAlIC8gdmFyKC0tbikgLSAyOHB4KTt0cmFuc2l0aW9uOmluc2V0LWlu'
+    'bGluZS1zdGFydCAuNXMgY3ViaWMtYmV6aWVyKC4zNCwxLjMsLjY0LDEpO2FuaW1hdGlvbjptdFBvcCAuNDVzIGN1YmljLWJlemll'
+    'ciguMzQsMS41NiwuNjQsMSkgYm90aH0uYm90dG9tLW5hdi5tdC1zbGlkZTo6YmVmb3Jle2FuaW1hdGlvbjptdFNsIC41NXMgY3Vi'
+    'aWMtYmV6aWVyKC4zNCwxLjMsLjY0LDEpIGJvdGh9LmJvdHRvbS1uYXY6bm90KDpoYXMoYS5hY3RpdmUpKTo6YmVmb3Jle2Rpc3Bs'
+    'YXk6bm9uZX1Aa2V5ZnJhbWVzIG10UG9wezAle3RyYW5zZm9ybTpzY2FsZSgwKX0xMDAle3RyYW5zZm9ybTpzY2FsZSgxKX19QGtl'
+    'eWZyYW1lcyBtdFNsezAle2luc2V0LWlubGluZS1zdGFydDp2YXIoLS1mcm9tKTt0cmFuc2Zvcm06dHJhbnNsYXRlWSgwKSBzY2Fs'
+    'ZSgxKX0zNSV7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoMTJweCkgc2NhbGUoLjg2KX0xMDAle3RyYW5zZm9ybTp0cmFuc2xhdGVZKDAp'
+    'IHNjYWxlKDEpfX1Aa2V5ZnJhbWVzIG10SWN7MCV7b3BhY2l0eTowO3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0yMHB4KSBzY2FsZSgu'
+    'NCl9MTAwJXtvcGFjaXR5OjE7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTIwcHgpIHNjYWxlKDEpfX0uYm90dG9tLW5hdiBhLmFjdGl2'
+    'ZXtjb2xvcjp2YXIoLS1wcmltYXJ5Mil9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne2NvbG9yOiNmZmY7ZmlsdGVyOm5vbmU7dHJh'
+    'bnNmb3JtOnRyYW5zbGF0ZVkoLTIwcHgpO2FuaW1hdGlvbjptdEljIC40cyAuMnMgY3ViaWMtYmV6aWVyKC4zNCwxLjU2LC42NCwx'
+    'KSBib3RoICFpbXBvcnRhbnR9LmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Bhbntmb250LXdlaWdodDo5MDB9Ym9keXtwYWRkaW5nLWJv'
+    'dHRvbToxMDhweH0nKSwgKCdhbl9tYWdpYycsICfYs9it2LEg2KfZhNiv2KfYptix2KknLCAiQHN1cHBvcnRzIHNlbGVjdG9yKDpo'
+    'YXMoYSkpey5ib3R0b20tbmF2IGF7cG9zaXRpb246cmVsYXRpdmU7ei1pbmRleDoxO2ZvbnQtd2VpZ2h0OjcwMDttaW4td2lkdGg6'
+    'MH0uYm90dG9tLW5hdiBhIHN2Z3tkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7dmlzaWJpbGl0eTp2aXNpYmxlICFpbXBvcnRhbnQ7'
+    'b3BhY2l0eToxICFpbXBvcnRhbnR9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpKSBhe2ZvbnQtc2l6ZTptaW4oMTAuNXB4'
+    'LGNhbGMoKDEwMHZ3IC0gMjRweCkvNDIuMikpfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KSkgYXtmb250LXNpemU6bWlu'
+    'KDEwLjVweCxjYWxjKCgxMDB2dyAtIDI0cHgpLzUwLjYpKX0uYm90dG9tLW5hdnstLW46MjstLWk6MDstLWc6NXB4fS5ib3R0b20t'
+    'bmF2OmhhcyhhOm50aC1jaGlsZCg1KSl7LS1nOjBweH0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykpey0tbjozfS5ib3R0'
+    'b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KSl7LS1uOjR9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDUpKXstLW46NX0uYm90'
+    'dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNikpey0tbjo2fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgxKS5hY3RpdmUpey0t'
+    'aTowfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCgyKS5hY3RpdmUpey0taToxfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGls'
+    'ZCgzKS5hY3RpdmUpey0taToyfS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg0KS5hY3RpdmUpey0taTozfS5ib3R0b20tbmF2'
+    'OmhhcyhhOm50aC1jaGlsZCg1KS5hY3RpdmUpey0taTo0fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg2KS5hY3RpdmUpey0t'
+    'aTo1fS5ib3R0b20tbmF2LFtkYXRhLXRoZW1lPSdsaWdodCddIC5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4O2JvdHRv'
+    'bTpjYWxjKDEwcHggKyBlbnYoc2FmZS1hcmVhLWluc2V0LWJvdHRvbSkpO2hlaWdodDo2OHB4O3BhZGRpbmc6MDtib3JkZXI6MXB4'
+    'IHNvbGlkIHZhcigtLWJvcmRlcik7Ym9yZGVyLXJhZGl1czoyNHB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCkgIWltcG9ydGFudDti'
+    'b3gtc2hhZG93OjAgMTBweCAyOHB4IHJnYmEoMCwwLDAsLjMpfS5ib3R0b20tbmF2OjpiZWZvcmV7Y29udGVudDonJztwb3NpdGlv'
+    'bjphYnNvbHV0ZTt6LWluZGV4OjA7cG9pbnRlci1ldmVudHM6bm9uZTtvcGFjaXR5OjA7dG9wOi0yNHB4O3dpZHRoOjUycHg7aGVp'
+    'Z2h0OjUycHg7Ym94LXNpemluZzpib3JkZXItYm94O2JvcmRlci1yYWRpdXM6NTAlO2JvcmRlcjo2cHggc29saWQgdmFyKC0tYmcp'
+    'O2JhY2tncm91bmQ6dmFyKC0tZ3JhZGllbnQpO2JveC1zaGFkb3c6MCA4cHggMThweCByZ2JhKDk5LDEwMiwyNDEsLjQ1KTtpbnNl'
+    'dC1pbmxpbmUtc3RhcnQ6Y2FsYyh2YXIoLS1pKSoxMDAlL3ZhcigtLW4pICsgKDEwMCUvdmFyKC0tbikgLSA1MnB4KS8yKTthbmlt'
+    'YXRpb246YW5Qb3AgLjVzIGN1YmljLWJlemllciguMzQsMS41NiwuNjQsMSkgYm90aH0uYm90dG9tLW5hdjpoYXMoYS5hY3RpdmUp'
+    'OjpiZWZvcmV7b3BhY2l0eToxfS5ib3R0b20tbmF2Lm10LXNsaWRlOjpiZWZvcmV7YW5pbWF0aW9uOmFuU2xDIC41NXMgY3ViaWMt'
+    'YmV6aWVyKC4zNCwxLjMsLjY0LDEpIGJvdGh9QGtleWZyYW1lcyBhblBvcHswJXt0cmFuc2Zvcm06c2NhbGUoMCl9MTAwJXt0cmFu'
+    'c2Zvcm06c2NhbGUoMSl9fUBrZXlmcmFtZXMgYW5TbEN7MCV7aW5zZXQtaW5saW5lLXN0YXJ0OmNhbGModmFyKC0tZnJvbSkgKyAy'
+    'cHgpfX1odG1sIC5ib3R0b20tbmF2IGF7Y29sb3I6dmFyKC0tbXV0ZWQpfWh0bWwgLmJvdHRvbS1uYXYgYS5hY3RpdmV7Y29sb3I6'
+    'dmFyKC0tcHJpbWFyeSl9aHRtbCAuYm90dG9tLW5hdiBhIHNwYW46bGFzdC1jaGlsZHtwb3NpdGlvbjphYnNvbHV0ZTtib3R0b206'
+    'OXB4O29wYWNpdHk6MDt0cmFuc2Zvcm06dHJhbnNsYXRlWSg2cHgpO2Rpc3BsYXk6YmxvY2t9aHRtbCAuYm90dG9tLW5hdiBhLmFj'
+    'dGl2ZSBzcGFuOmxhc3QtY2hpbGR7b3BhY2l0eToxO3RyYW5zZm9ybTpub25lO2FuaW1hdGlvbjphbkxibCAuNXMgLjEycyBib3Ro'
+    'fUBrZXlmcmFtZXMgYW5MYmx7MCV7b3BhY2l0eTowO3RyYW5zZm9ybTp0cmFuc2xhdGVZKDhweCl9MTAwJXtvcGFjaXR5OjE7dHJh'
+    'bnNmb3JtOm5vbmV9fWh0bWwgLmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne2NvbG9yOiNmZmY7ZmlsdGVyOm5vbmU7dHJhbnNmb3Jt'
+    'OnRyYW5zbGF0ZVkoLTMxcHgpO2FuaW1hdGlvbjphbkljbyAuNTVzIGN1YmljLWJlemllciguMzQsMS41NiwuNjQsMSkgYm90aH1A'
+    'a2V5ZnJhbWVzIGFuSWNvezAle3RyYW5zZm9ybTp0cmFuc2xhdGVZKDApIHNjYWxlKC43KX0xMDAle3RyYW5zZm9ybTp0cmFuc2xh'
+    'dGVZKC0zMXB4KSBzY2FsZSgxKX19fSIpLCAoJ2FuX3BpbGxncm93JywgJ9mD2KjYs9mI2YTYqSDYqtiq2YXYr9ivJywgIkBzdXBw'
+    'b3J0cyBzZWxlY3Rvcig6aGFzKGEpKXsuYm90dG9tLW5hdixbZGF0YS10aGVtZT0nbGlnaHQnXSAuYm90dG9tLW5hdntsZWZ0OjEy'
+    'cHg7cmlnaHQ6MTJweDtib3R0b206Y2FsYygxMHB4ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pKTtoZWlnaHQ6NjRweDtw'
+    'YWRkaW5nOjAgOHB4O2dhcDo0cHg7anVzdGlmeS1jb250ZW50OmNlbnRlcjtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7'
+    'Ym9yZGVyLXJhZGl1czozMnB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCkgIWltcG9ydGFudDtib3gtc2hhZG93OjAgMTBweCAyOHB4'
+    'IHJnYmEoMCwwLDAsLjMpfWh0bWwgLmJvdHRvbS1uYXYgYXtmbGV4OjEgMSAwO2hlaWdodDo0NnB4O2ZsZXgtZGlyZWN0aW9uOnJv'
+    'dztnYXA6MDtib3JkZXItcmFkaXVzOjIzcHg7b3ZlcmZsb3c6aGlkZGVuO2NvbG9yOnZhcigtLW11dGVkKTtmb250LXdlaWdodDo3'
+    'MDA7bWluLXdpZHRoOjB9aHRtbCAuYm90dG9tLW5hdiBhIHN2Z3tkaXNwbGF5OmJsb2NrICFpbXBvcnRhbnQ7ZmxleC1zaHJpbms6'
+    'MH1odG1sIC5ib3R0b20tbmF2IGEuYWN0aXZle2ZsZXg6Mi42IDEgMDtnYXA6N3B4O2JhY2tncm91bmQ6dmFyKC0tZ3JhZGllbnQp'
+    'O2NvbG9yOiNmZmY7Ym94LXNoYWRvdzowIDZweCAxNnB4IHJnYmEoOTksMTAyLDI0MSwuNCk7YW5pbWF0aW9uOmFuR3JvdyAuNXMg'
+    'Y3ViaWMtYmV6aWVyKC4zNCwxLjMsLjY0LDEpIGJvdGh9aHRtbCAuYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7ZmlsdGVyOm5vbmU7'
+    'YW5pbWF0aW9uOm5vbmU7dHJhbnNmb3JtOm5vbmV9aHRtbCAuYm90dG9tLW5hdiBhIHNwYW46bGFzdC1jaGlsZHttYXgtd2lkdGg6'
+    'MDtvcGFjaXR5OjA7d2hpdGUtc3BhY2U6bm93cmFwO292ZXJmbG93OmhpZGRlbjtmb250LXNpemU6MTFweH1odG1sIC5ib3R0b20t'
+    'bmF2IGEuYWN0aXZlIHNwYW46bGFzdC1jaGlsZHttYXgtd2lkdGg6OTBweDtvcGFjaXR5OjE7YW5pbWF0aW9uOmFuRmFkZSAuNXMg'
+    'LjA4cyBib3RofUBrZXlmcmFtZXMgYW5Hcm93ezAle2ZsZXgtZ3JvdzoxfTEwMCV7ZmxleC1ncm93OjIuNn19QGtleWZyYW1lcyBh'
+    'bkZhZGV7MCV7bWF4LXdpZHRoOjA7b3BhY2l0eTowfTEwMCV7bWF4LXdpZHRoOjkwcHg7b3BhY2l0eToxfX19IiksICgnYW5fZmxv'
+    'd2xpbmUnLCAn2K7YtyDZhdiq2K/ZgdmCJywgIkBzdXBwb3J0cyBzZWxlY3Rvcig6aGFzKGEpKXsuYm90dG9tLW5hdiBhe3Bvc2l0'
+    'aW9uOnJlbGF0aXZlO3otaW5kZXg6MTtmb250LXdlaWdodDo3MDA7bWluLXdpZHRoOjB9LmJvdHRvbS1uYXYgYSBzdmd7ZGlzcGxh'
+    'eTpibG9jayAhaW1wb3J0YW50O3Zpc2liaWxpdHk6dmlzaWJsZSAhaW1wb3J0YW50O29wYWNpdHk6MSAhaW1wb3J0YW50fS5ib3R0'
+    'b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1KSkgYXtmb250LXNpemU6bWluKDEwLjVweCxjYWxjKCgxMDB2dyAtIDI0cHgpLzQyLjIp'
+    'KX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNikpIGF7Zm9udC1zaXplOm1pbigxMC41cHgsY2FsYygoMTAwdncgLSAyNHB4'
+    'KS81MC42KSl9LmJvdHRvbS1uYXZ7LS1uOjI7LS1pOjA7LS1nOjVweH0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSkpey0t'
+    'ZzowcHh9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDMpKXstLW46M30uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNCkp'
+    'ey0tbjo0fS5ib3R0b20tbmF2OmhhcyhhOm50aC1jaGlsZCg1KSl7LS1uOjV9LmJvdHRvbS1uYXY6aGFzKGE6bnRoLWNoaWxkKDYp'
+    'KXstLW46Nn0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMSkuYWN0aXZlKXstLWk6MH0uYm90dG9tLW5hdjpoYXMoYTpudGgt'
+    'Y2hpbGQoMikuYWN0aXZlKXstLWk6MX0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoMykuYWN0aXZlKXstLWk6Mn0uYm90dG9t'
+    'LW5hdjpoYXMoYTpudGgtY2hpbGQoNCkuYWN0aXZlKXstLWk6M30uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNSkuYWN0aXZl'
+    'KXstLWk6NH0uYm90dG9tLW5hdjpoYXMoYTpudGgtY2hpbGQoNikuYWN0aXZlKXstLWk6NX0uYm90dG9tLW5hdixbZGF0YS10aGVt'
+    'ZT0nbGlnaHQnXSAuYm90dG9tLW5hdntsZWZ0OjA7cmlnaHQ6MDtib3R0b206MDtoZWlnaHQ6NjZweDtwYWRkaW5nOjAgMCBlbnYo'
+    'c2FmZS1hcmVhLWluc2V0LWJvdHRvbSk7Ym94LXNpemluZzpjb250ZW50LWJveDtib3JkZXI6MDtib3JkZXItcmFkaXVzOjA7YmFj'
+    'a2dyb3VuZDp2YXIoLS1jYXJkKSAhaW1wb3J0YW50O2JveC1zaGFkb3c6MCAtNnB4IDI0cHggcmdiYSgwLDAsMCwuMjUpfS5ib3R0'
+    'b20tbmF2OjphZnRlcntjb250ZW50OicnO3Bvc2l0aW9uOmFic29sdXRlO3BvaW50ZXItZXZlbnRzOm5vbmU7dG9wOjA7bGVmdDow'
+    'O3JpZ2h0OjA7aGVpZ2h0OjJweDtiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCg5MGRlZyx2YXIoLS1wcmltYXJ5KSwjMDZiNmQ0'
+    'LHZhcigtLXByaW1hcnkyKSx2YXIoLS1wcmltYXJ5KSwjMDZiNmQ0LHZhcigtLXByaW1hcnkyKSx2YXIoLS1wcmltYXJ5KSk7YmFj'
+    'a2dyb3VuZC1zaXplOjIwMCUgMTAwJTthbmltYXRpb246YW5GbG93IDNzIGxpbmVhciBpbmZpbml0ZX1Aa2V5ZnJhbWVzIGFuRmxv'
+    'd3t0b3tiYWNrZ3JvdW5kLXBvc2l0aW9uOjEwMCUgMH19LmJvdHRvbS1uYXY6OmJlZm9yZXtjb250ZW50OicnO3Bvc2l0aW9uOmFi'
+    'c29sdXRlO3otaW5kZXg6MDtwb2ludGVyLWV2ZW50czpub25lO29wYWNpdHk6MDt0b3A6MDtoZWlnaHQ6M3B4O3dpZHRoOmNhbGMo'
+    'MTAwJS92YXIoLS1uKSouNCk7Ym9yZGVyLXJhZGl1czowIDAgNnB4IDZweDtiYWNrZ3JvdW5kOnZhcigtLXByaW1hcnkyKTtib3gt'
+    'c2hhZG93OjAgMCAxNHB4IDNweCB2YXIoLS1wcmltYXJ5KTtpbnNldC1pbmxpbmUtc3RhcnQ6Y2FsYyh2YXIoLS1pKSoxMDAlL3Zh'
+    'cigtLW4pICsgMTAwJS92YXIoLS1uKSouMyk7YW5pbWF0aW9uOmFuUG9wMiAuNDVzIGVhc2UgYm90aH0uYm90dG9tLW5hdjpoYXMo'
+    'YS5hY3RpdmUpOjpiZWZvcmV7b3BhY2l0eToxfS5ib3R0b20tbmF2Lm10LXNsaWRlOjpiZWZvcmV7YW5pbWF0aW9uOmFuU2wyIC41'
+    'cyBjdWJpYy1iZXppZXIoLjM0LDEuMywuNjQsMSkgYm90aH1Aa2V5ZnJhbWVzIGFuUG9wMnswJXt0cmFuc2Zvcm06c2NhbGVYKDAp'
+    'fTEwMCV7dHJhbnNmb3JtOnNjYWxlWCgxKX19QGtleWZyYW1lcyBhblNsMnswJXtpbnNldC1pbmxpbmUtc3RhcnQ6Y2FsYyh2YXIo'
+    'LS1mcm9tKSArIDI4cHggLSAxMDAlL3ZhcigtLW4pKi4yKX19aHRtbCAuYm90dG9tLW5hdiBhe2NvbG9yOnZhcigtLW11dGVkKX1o'
+    'dG1sIC5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZhcigtLXByaW1hcnkyKX1odG1sIC5ib3R0b20tbmF2IGEuYWN0aXZlIHN2'
+    'Z3t0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KTtmaWx0ZXI6ZHJvcC1zaGFkb3coMCAwIDZweCB2YXIoLS1wcmltYXJ5KSk7YW5p'
+    'bWF0aW9uOm5vbmV9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJlZHVjZSl7LmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6'
+    'OmFmdGVyLC5uYXYsLm5hdjo6YmVmb3JlLC5uYXY6OmFmdGVye2FuaW1hdGlvbjpub25lICFpbXBvcnRhbnR9fX0iKSwgKCdhbl9i'
+    'dWJibGUnLCAn2YHZgtin2LnYqSDYp9mE2KPZitmC2YjZhtipJywgIkBzdXBwb3J0cyBzZWxlY3Rvcig6aGFzKGEpKXsuYm90dG9t'
+    'LW5hdixbZGF0YS10aGVtZT0nbGlnaHQnXSAuYm90dG9tLW5hdntsZWZ0OjEycHg7cmlnaHQ6MTJweDtib3R0b206Y2FsYygxMHB4'
+    'ICsgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20pKTtoZWlnaHQ6NjhweDtwYWRkaW5nOjA7Ym9yZGVyOjFweCBzb2xpZCB2YXIo'
+    'LS1ib3JkZXIpO2JvcmRlci1yYWRpdXM6MjZweDtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpICFpbXBvcnRhbnQ7Ym94LXNoYWRvdzow'
+    'IDEwcHggMjhweCByZ2JhKDAsMCwwLC4zKX1odG1sIC5ib3R0b20tbmF2IGF7Y29sb3I6dmFyKC0tbXV0ZWQpO2ZvbnQtd2VpZ2h0'
+    'OjcwMDttaW4td2lkdGg6MH1odG1sIC5ib3R0b20tbmF2IGEgc3Zne2Rpc3BsYXk6YmxvY2sgIWltcG9ydGFudDt2aXNpYmlsaXR5'
+    'OnZpc2libGUgIWltcG9ydGFudDtvcGFjaXR5OjEgIWltcG9ydGFudH1odG1sIC5ib3R0b20tbmF2IGEuYWN0aXZle2NvbG9yOnZh'
+    'cigtLXByaW1hcnkpfWh0bWwgLmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne3dpZHRoOjQwcHg7aGVpZ2h0OjQwcHg7cGFkZGluZzo5'
+    'cHg7Ym94LXNpemluZzpib3JkZXItYm94O2JvcmRlci1yYWRpdXM6NTAlO2JhY2tncm91bmQ6dmFyKC0tZ3JhZGllbnQpO2NvbG9y'
+    'OiNmZmY7ZmlsdGVyOm5vbmU7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEycHgpO2JveC1zaGFkb3c6MCA4cHggMTZweCByZ2JhKDk5'
+    'LDEwMiwyNDEsLjQ1KTthbmltYXRpb246YW5CdWIgLjU1cyBjdWJpYy1iZXppZXIoLjM0LDEuNTYsLjY0LDEpIGJvdGh9aHRtbCAu'
+    'Ym90dG9tLW5hdiBhLmFjdGl2ZSBzcGFuOmxhc3QtY2hpbGR7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLThweCl9QGtleWZyYW1lcyBh'
+    'bkJ1YnswJXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg4cHgpIHNjYWxlKC40KTtvcGFjaXR5Oi4yfTEwMCV7dHJhbnNmb3JtOnRyYW5z'
+    'bGF0ZVkoLTEycHgpIHNjYWxlKDEpO29wYWNpdHk6MX19fSIpLCAoJ2FuX2RvdGp1bXAnLCAn2YbZgti32Kkg2YLYp9mB2LLYqScs'
+    'ICJAc3VwcG9ydHMgc2VsZWN0b3IoOmhhcyhhKSl7LmJvdHRvbS1uYXYsW2RhdGEtdGhlbWU9J2xpZ2h0J10gLmJvdHRvbS1uYXZ7'
+    'bGVmdDowO3JpZ2h0OjA7Ym90dG9tOjA7aGVpZ2h0OjY2cHg7cGFkZGluZzowIDAgZW52KHNhZmUtYXJlYS1pbnNldC1ib3R0b20p'
+    'O2JveC1zaXppbmc6Y29udGVudC1ib3g7Ym9yZGVyOjA7Ym9yZGVyLXRvcDoxcHggc29saWQgdmFyKC0tYm9yZGVyKTtib3JkZXIt'
+    'cmFkaXVzOjIycHggMjJweCAwIDA7YmFja2dyb3VuZDp2YXIoLS1jYXJkKSAhaW1wb3J0YW50fWh0bWwgLmJvdHRvbS1uYXYgYXtj'
+    'b2xvcjp2YXIoLS1tdXRlZCk7Zm9udC13ZWlnaHQ6NzAwO21pbi13aWR0aDowfWh0bWwgLmJvdHRvbS1uYXYgYS5hY3RpdmV7Y29s'
+    'b3I6dmFyKC0tcHJpbWFyeSl9aHRtbCAuYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7ZmlsdGVyOmRyb3Atc2hhZG93KDAgMCA3cHgg'
+    'dmFyKC0tcHJpbWFyeSkpO2FuaW1hdGlvbjphbkp1bXAgLjZzIGN1YmljLWJlemllciguMzQsMS41NiwuNjQsMSkgYm90aH1odG1s'
+    'IC5ib3R0b20tbmF2IGEuYWN0aXZlOjphZnRlcntjb250ZW50OicnO3Bvc2l0aW9uOmFic29sdXRlO2JvdHRvbTo1cHg7d2lkdGg6'
+    'NXB4O2hlaWdodDo1cHg7Ym9yZGVyLXJhZGl1czo1MCU7YmFja2dyb3VuZDp2YXIoLS1wcmltYXJ5KTtib3gtc2hhZG93OjAgMCA4'
+    'cHggdmFyKC0tcHJpbWFyeSk7YW5pbWF0aW9uOmFuRG90IC41cyAuMXMgYm90aH1Aa2V5ZnJhbWVzIGFuSnVtcHswJXt0cmFuc2Zv'
+    'cm06dHJhbnNsYXRlWSgwKX00MCV7dHJhbnNmb3JtOnRyYW5zbGF0ZVkoLTEycHgpfTEwMCV7dHJhbnNmb3JtOnRyYW5zbGF0ZVko'
+    'LTNweCl9fUBrZXlmcmFtZXMgYW5Eb3R7MCV7dHJhbnNmb3JtOnNjYWxlKDApfTEwMCV7dHJhbnNmb3JtOnNjYWxlKDEpfX19Iiks'
+    'ICgnYW5fc2hpbmViYXInLCAn2YTZhdi52KfZhicsICJAc3VwcG9ydHMgc2VsZWN0b3IoOmhhcyhhKSl7LmJvdHRvbS1uYXYsW2Rh'
+    'dGEtdGhlbWU9J2xpZ2h0J10gLmJvdHRvbS1uYXZ7bGVmdDoxMnB4O3JpZ2h0OjEycHg7Ym90dG9tOmNhbGMoMTBweCArIGVudihz'
+    'YWZlLWFyZWEtaW5zZXQtYm90dG9tKSk7aGVpZ2h0OjY2cHg7cGFkZGluZzowO2JvcmRlcjoxcHggc29saWQgdmFyKC0tYm9yZGVy'
+    'KTtib3JkZXItcmFkaXVzOjI0cHg7YmFja2dyb3VuZDp2YXIoLS1jYXJkKSAhaW1wb3J0YW50O2JveC1zaGFkb3c6MCAxMHB4IDI4'
+    'cHggcmdiYSgwLDAsMCwuMyk7b3ZlcmZsb3c6aGlkZGVufS5ib3R0b20tbmF2OjphZnRlcntjb250ZW50OicnO3Bvc2l0aW9uOmFi'
+    'c29sdXRlO3BvaW50ZXItZXZlbnRzOm5vbmU7dG9wOjA7Ym90dG9tOjA7d2lkdGg6NDAlO2xlZnQ6LTUwJTtiYWNrZ3JvdW5kOmxp'
+    'bmVhci1ncmFkaWVudCgxMDBkZWcsdHJhbnNwYXJlbnQscmdiYSgyNTUsMjU1LDI1NSwuMTYpLHRyYW5zcGFyZW50KTt0cmFuc2Zv'
+    'cm06c2tld1goLTIwZGVnKTthbmltYXRpb246YW5TaGluZSA0LjVzIGVhc2UtaW4tb3V0IGluZmluaXRlfUBrZXlmcmFtZXMgYW5T'
+    'aGluZXswJSw1NSV7bGVmdDotNTAlfTEwMCV7bGVmdDoxMzAlfX1odG1sIC5ib3R0b20tbmF2IGF7cG9zaXRpb246cmVsYXRpdmU7'
+    'ei1pbmRleDoxO2NvbG9yOnZhcigtLW11dGVkKTtmb250LXdlaWdodDo3MDA7bWluLXdpZHRoOjB9aHRtbCAuYm90dG9tLW5hdiBh'
+    'LmFjdGl2ZXtjb2xvcjp2YXIoLS1wcmltYXJ5Mil9aHRtbCAuYm90dG9tLW5hdiBhLmFjdGl2ZSBzdmd7ZmlsdGVyOmRyb3Atc2hh'
+    'ZG93KDAgMCA2cHggdmFyKC0tcHJpbWFyeSkpO2FuaW1hdGlvbjpub25lO3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpfWh0bWwg'
+    'LmJvdHRvbS1uYXYgYS5hY3RpdmU6OmJlZm9yZXtjb250ZW50OicnO3Bvc2l0aW9uOmFic29sdXRlO2JvdHRvbTo3cHg7d2lkdGg6'
+    'MjJweDtoZWlnaHQ6M3B4O2JvcmRlci1yYWRpdXM6M3B4O2JhY2tncm91bmQ6dmFyKC0tZ3JhZGllbnQpO2JveC1zaGFkb3c6MCAw'
+    'IDEwcHggdmFyKC0tcHJpbWFyeSk7YW5pbWF0aW9uOmFuQmFyIC40NXMgYm90aH1Aa2V5ZnJhbWVzIGFuQmFyezAle3dpZHRoOjB9'
+    'MTAwJXt3aWR0aDoyMnB4fX1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsuYm90dG9tLW5hdiwuYm90dG9t'
+    'LW5hdjo6YWZ0ZXIsLm5hdiwubmF2OjpiZWZvcmUsLm5hdjo6YWZ0ZXJ7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19fSIpLCAo'
+    'J2FuX2dyYWRib3JkZXInLCAn2KXYt9in2LEg2YXYqtit2LHZgycsICdAc3VwcG9ydHMgc2VsZWN0b3IoOmhhcyhhKSl7aHRtbCAu'
+    'Ym90dG9tLW5hdi5ib3R0b20tbmF2e2xlZnQ6MTJweDtyaWdodDoxMnB4O2JvdHRvbTpjYWxjKDEwcHggKyBlbnYoc2FmZS1hcmVh'
+    'LWluc2V0LWJvdHRvbSkpO2hlaWdodDo2NnB4O3BhZGRpbmc6MDtib3JkZXI6MnB4IHNvbGlkIHRyYW5zcGFyZW50O2JvcmRlci1y'
+    'YWRpdXM6MjZweDtiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCh2YXIoLS1jYXJkKSx2YXIoLS1jYXJkKSkgcGFkZGluZy1ib3gs'
+    'bGluZWFyLWdyYWRpZW50KDkwZGVnLHZhcigtLXByaW1hcnkpLCMwNmI2ZDQsdmFyKC0tcHJpbWFyeTIpLHZhcigtLXByaW1hcnkp'
+    'LCMwNmI2ZDQsdmFyKC0tcHJpbWFyeTIpLHZhcigtLXByaW1hcnkpKSBib3JkZXItYm94O2JhY2tncm91bmQtc2l6ZToxMDAlIDEw'
+    'MCUsMjAwJSAxMDAlO2JveC1zaGFkb3c6MCAxMHB4IDI4cHggcmdiYSgwLDAsMCwuMyk7YW5pbWF0aW9uOmFuQmQgNHMgbGluZWFy'
+    'IGluZmluaXRlfUBrZXlmcmFtZXMgYW5CZHt0b3tiYWNrZ3JvdW5kLXBvc2l0aW9uOjAgMCwxMDAlIDB9fWh0bWwgLmJvdHRvbS1u'
+    'YXYgYXtjb2xvcjp2YXIoLS1tdXRlZCk7Zm9udC13ZWlnaHQ6NzAwO21pbi13aWR0aDowfWh0bWwgLmJvdHRvbS1uYXYgYS5hY3Rp'
+    'dmV7Y29sb3I6dmFyKC0tcHJpbWFyeTIpfWh0bWwgLmJvdHRvbS1uYXYgYS5hY3RpdmUgc3Zne2ZpbHRlcjpkcm9wLXNoYWRvdygw'
+    'IDAgN3B4IHZhcigtLXByaW1hcnkpKTt0cmFuc2Zvcm06dHJhbnNsYXRlWSgtMnB4KTthbmltYXRpb246YW5KdW1wMiAuNXMgY3Vi'
+    'aWMtYmV6aWVyKC4zNCwxLjU2LC42NCwxKSBib3RofUBrZXlmcmFtZXMgYW5KdW1wMnswJXt0cmFuc2Zvcm06dHJhbnNsYXRlWSg0'
+    'cHgpIHNjYWxlKC44KX0xMDAle3RyYW5zZm9ybTp0cmFuc2xhdGVZKC0ycHgpIHNjYWxlKDEpfX1AbWVkaWEgKHByZWZlcnMtcmVk'
+    'dWNlZC1tb3Rpb246cmVkdWNlKXsuYm90dG9tLW5hdiwuYm90dG9tLW5hdjo6YWZ0ZXIsLm5hdiwubmF2OjpiZWZvcmUsLm5hdjo6'
+    'YWZ0ZXJ7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19fScpXQpUT1BfU1RZTEVTID0gWygndHBfZ2xhc3MnLCAn2LLYrNin2Kwg'
+    '2LnYp9im2YUnLCAiLm5hdnt0b3A6OHB4O21hcmdpbjo4cHggMTJweCAwO3BhZGRpbmc6MTBweCAxNHB4O2JvcmRlcjoxcHggc29s'
+    'aWQgcmdiYSgyNTUsMjU1LDI1NSwuMik7Ym9yZGVyLXJhZGl1czoyNnB4O2JhY2tncm91bmQ6cmdiYSgyMCwyNiw0MywuNjIpOy13'
+    'ZWJraXQtYmFja2Ryb3AtZmlsdGVyOmJsdXIoMThweCk7YmFja2Ryb3AtZmlsdGVyOmJsdXIoMThweCk7Ym94LXNoYWRvdzowIDEw'
+    'cHggMjhweCByZ2JhKDAsMCwwLC4zKX1bZGF0YS10aGVtZT0nbGlnaHQnXSAubmF2e2JhY2tncm91bmQ6cmdiYSgyNTUsMjU1LDI1'
+    'NSwuNzUpO2JvcmRlci1jb2xvcjpyZ2JhKDAsMCwwLC4wOCl9Lm5hdiAuYnJhbmQtdGV4dHt3aGl0ZS1zcGFjZTpub3dyYXB9Iiks'
+    'ICgndHBfbGluZScsICfYrti3INmF2KrYr9ix2KwnLCAnLm5hdntib3JkZXItYm90dG9tOjA7YmFja2dyb3VuZDp2YXIoLS1jYXJk'
+    'KX0ubmF2OjphZnRlcntjb250ZW50OiIiO3Bvc2l0aW9uOmFic29sdXRlO2xlZnQ6MDtyaWdodDowO2JvdHRvbTowO2hlaWdodDoz'
+    'cHg7YmFja2dyb3VuZDp2YXIoLS1ncmFkaWVudCx2YXIoLS1wcmltYXJ5KSk7cG9pbnRlci1ldmVudHM6bm9uZX0ubmF2IC5icmFu'
+    'ZC10ZXh0e3doaXRlLXNwYWNlOm5vd3JhcH0nKSwgKCd0cF9jdXJ2ZScsICfZhdmG2K3ZhtmKJywgJy5uYXZ7Ym9yZGVyLXJhZGl1'
+    'czowIDAgMjZweCAyNnB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym9yZGVyLWJvdHRvbToycHggc29saWQgdmFyKC0tcHJpbWFy'
+    'eSk7Ym94LXNoYWRvdzowIDhweCAyNHB4IHJnYmEoMCwwLDAsLjM1KX0ubmF2IC5icmFuZC10ZXh0e3doaXRlLXNwYWNlOm5vd3Jh'
+    'cH0nKSwgKCd0cF9jYXJkJywgJ9io2LfYp9mC2Kkg2LnYp9im2YXYqScsICcubmF2e3RvcDo4cHg7bWFyZ2luOjhweCAxMHB4IDA7'
+    'cGFkZGluZzoxMHB4IDE0cHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JvcmRlci1yYWRpdXM6MThweDtiYWNrZ3Jv'
+    'dW5kOnZhcigtLWNhcmQpO2JveC1zaGFkb3c6MCA2cHggMjBweCByZ2JhKDAsMCwwLC4yOCl9Lm5hdiAuYnJhbmQtdGV4dHt3aGl0'
+    'ZS1zcGFjZTpub3dyYXB9JyksICgndHBfdGludCcsICfYqtiv2LHYrCDZh9in2K/YpicsICcubmF2e2JhY2tncm91bmQ6dmFyKC0t'
+    'Y2FyZCk7Ym9yZGVyLWJvdHRvbToxcHggc29saWQgdmFyKC0tcHJpbWFyeSk7Ym94LXNoYWRvdzowIDRweCAxOHB4IHJnYmEoMCww'
+    'LDAsLjMpO292ZXJmbG93OmhpZGRlbn0ubmF2OjpiZWZvcmV7Y29udGVudDoiIjtwb3NpdGlvbjphYnNvbHV0ZTtsZWZ0OjA7cmln'
+    'aHQ6MDt0b3A6MDtib3R0b206MDtiYWNrZ3JvdW5kOnZhcigtLWdyYWRpZW50LHZhcigtLXByaW1hcnkpKTtvcGFjaXR5Oi4xNjtw'
+    'b2ludGVyLWV2ZW50czpub25lfS5uYXYgLmJyYW5kLXRleHR7d2hpdGUtc3BhY2U6bm93cmFwfScpLCAoJ3RwX2lzbGFuZCcsICfY'
+    'rNiy2YrYsdipJywgJy5uYXZ7dG9wOjhweDttYXJnaW46OHB4IDEycHggMDtwYWRkaW5nOjlweCAxNnB4O2JvcmRlcjoycHggc29s'
+    'aWQgdHJhbnNwYXJlbnQ7Ym9yZGVyLXJhZGl1czozMHB4O2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50KHZhcigtLWNhcmQpLHZh'
+    'cigtLWNhcmQpKSBwYWRkaW5nLWJveCx2YXIoLS1ncmFkaWVudCxsaW5lYXItZ3JhZGllbnQoMTM1ZGVnLCM2MzY2ZjEsIzA2YjZk'
+    'NCkpIGJvcmRlci1ib3g7Ym94LXNoYWRvdzowIDEwcHggMjhweCByZ2JhKDAsMCwwLC4zNSl9Lm5hdiAuYnJhbmQtdGV4dHt3aGl0'
+    'ZS1zcGFjZTpub3dyYXB9JyksICgndHBfYXVyb3JhJywgJ9i02YHZgiDZhtin2LnZhScsICcubmF2e2JhY2tncm91bmQ6dmFyKC0t'
+    'Y2FyZCk7Ym9yZGVyLWJvdHRvbToxcHggc29saWQgdmFyKC0tYm9yZGVyKTtvdmVyZmxvdzpoaWRkZW59Lm5hdjo6YmVmb3Jle2Nv'
+    'bnRlbnQ6IiI7cG9zaXRpb246YWJzb2x1dGU7bGVmdDowO3JpZ2h0OjA7dG9wOjA7Ym90dG9tOjA7cG9pbnRlci1ldmVudHM6bm9u'
+    'ZTtiYWNrZ3JvdW5kOnJhZGlhbC1ncmFkaWVudChjaXJjbGUgYXQgMCAwLHZhcigtLWcxLCM2MzY2ZjEpLHRyYW5zcGFyZW50IDU1'
+    'JSkscmFkaWFsLWdyYWRpZW50KGNpcmNsZSBhdCAxMDAlIDEwMCUsdmFyKC0tZzMsIzA2YjZkNCksdHJhbnNwYXJlbnQgNTUlKTtv'
+    'cGFjaXR5Oi4zfS5uYXYgLmJyYW5kLXRleHR7d2hpdGUtc3BhY2U6bm93cmFwfScpLCAoJ3RwX25lb25saW5lJywgJ9iu2Lcg2YXY'
+    'qtmI2YfYrCcsICcubmF2e2JvcmRlci1ib3R0b206MDtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpfS5uYXY6OmFmdGVye2NvbnRlbnQ6'
+    'IiI7cG9zaXRpb246YWJzb2x1dGU7bGVmdDo4JTtyaWdodDo4JTtib3R0b206MDtoZWlnaHQ6MnB4O2JvcmRlci1yYWRpdXM6MnB4'
+    'O2JhY2tncm91bmQ6dmFyKC0tZ3JhZGllbnQsdmFyKC0tcHJpbWFyeSkpO2JveC1zaGFkb3c6MCAwIDE0cHggMnB4IHZhcigtLXBy'
+    'aW1hcnkpO3BvaW50ZXItZXZlbnRzOm5vbmV9Lm5hdiAuYnJhbmQtdGV4dHt3aGl0ZS1zcGFjZTpub3dyYXB9JyksICgndHBfY2xl'
+    'YXInLCAn2LTZgdin2YEg2LnYtdix2YonLCAiLm5hdntiYWNrZ3JvdW5kOnJnYmEoMTUsMTUsMjYsLjM1KTstd2Via2l0LWJhY2tk'
+    'cm9wLWZpbHRlcjpibHVyKDE2cHgpIHNhdHVyYXRlKDEuNSk7YmFja2Ryb3AtZmlsdGVyOmJsdXIoMTZweCkgc2F0dXJhdGUoMS41'
+    'KTtib3JkZXItYm90dG9tOjFweCBzb2xpZCByZ2JhKDI1NSwyNTUsMjU1LC4wOCl9W2RhdGEtdGhlbWU9J2xpZ2h0J10gLm5hdnti'
+    'YWNrZ3JvdW5kOnJnYmEoMjU1LDI1NSwyNTUsLjU1KTtib3JkZXItYm90dG9tLWNvbG9yOnJnYmEoMCwwLDAsLjA2KX0ubmF2IC5i'
+    'cmFuZC10ZXh0e3doaXRlLXNwYWNlOm5vd3JhcDtiYWNrZ3JvdW5kOnZhcigtLWdyYWRpZW50LGxpbmVhci1ncmFkaWVudCg5MGRl'
+    'ZywjNjM2NmYxLCMwNmI2ZDQpKTstd2Via2l0LWJhY2tncm91bmQtY2xpcDp0ZXh0O2JhY2tncm91bmQtY2xpcDp0ZXh0Oy13ZWJr'
+    'aXQtdGV4dC1maWxsLWNvbG9yOnRyYW5zcGFyZW50fSIpLCAoJ3RwX3BpbGxzb2Z0JywgJ9mD2KjYs9mI2YTYqSDZhtin2LnZhdip'
+    'JywgJy5uYXZ7dG9wOjhweDttYXJnaW46OHB4IDE0cHggMDtwYWRkaW5nOjEwcHggMTZweDtib3JkZXI6MDtib3JkZXItcmFkaXVz'
+    'Ojk5OXB4O2JhY2tncm91bmQ6dmFyKC0tY2FyZCk7Ym94LXNoYWRvdzo2cHggNnB4IDE2cHggcmdiYSgwLDAsMCwuMzUpLC0zcHgg'
+    'LTNweCAxMHB4IHJnYmEoMjU1LDI1NSwyNTUsLjA0KX0ubmF2IC5icmFuZC10ZXh0e3doaXRlLXNwYWNlOm5vd3JhcH0nKSwgKCdh'
+    'dF9mbG93JywgJ9iu2Lcg2YXYqtiv2YHZgicsICJodG1sIC5uYXYubmF2e3RvcDowO3BhZGRpbmc6MTJweCAxNnB4O2JvcmRlcjow'
+    'O2JvcmRlci1ib3R0b206MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtib3gtc2hhZG93OjAg'
+    'NnB4IDIwcHggcmdiYSgwLDAsMCwuMjIpfS5uYXY6OmFmdGVye2NvbnRlbnQ6Jyc7cG9zaXRpb246YWJzb2x1dGU7cG9pbnRlci1l'
+    'dmVudHM6bm9uZTtsZWZ0OjA7cmlnaHQ6MDtib3R0b206LTFweDtoZWlnaHQ6MnB4O2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50'
+    'KDkwZGVnLHZhcigtLXByaW1hcnkpLCMwNmI2ZDQsdmFyKC0tcHJpbWFyeTIpLHZhcigtLXByaW1hcnkpLCMwNmI2ZDQsdmFyKC0t'
+    'cHJpbWFyeTIpLHZhcigtLXByaW1hcnkpKTtiYWNrZ3JvdW5kLXNpemU6MjAwJSAxMDAlO2FuaW1hdGlvbjphbkZsb3cgM3MgbGlu'
+    'ZWFyIGluZmluaXRlfUBrZXlmcmFtZXMgYW5GbG93e3Rve2JhY2tncm91bmQtcG9zaXRpb246MTAwJSAwfX0ubmF2IC5icmFuZC10'
+    'ZXh0e3doaXRlLXNwYWNlOm5vd3JhcH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVkdWNlKXsuYm90dG9tLW5hdiwu'
+    'Ym90dG9tLW5hdjo6YWZ0ZXIsLm5hdiwubmF2OjpiZWZvcmUsLm5hdjo6YWZ0ZXJ7YW5pbWF0aW9uOm5vbmUgIWltcG9ydGFudH19'
+    'IiksICgnYXRfZ3JhZGJvcmRlcicsICfYpdi32KfYsSDZhdiq2K3YsdmDJywgJ2h0bWwgLm5hdi5uYXZ7dG9wOjhweDttYXJnaW46'
+    'OHB4IDEycHggMDtwYWRkaW5nOjEwcHggMTRweDtib3JkZXI6MnB4IHNvbGlkIHRyYW5zcGFyZW50O2JvcmRlci1yYWRpdXM6MjRw'
+    'eDtiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCh2YXIoLS1jYXJkKSx2YXIoLS1jYXJkKSkgcGFkZGluZy1ib3gsbGluZWFyLWdy'
+    'YWRpZW50KDkwZGVnLHZhcigtLXByaW1hcnkpLCMwNmI2ZDQsdmFyKC0tcHJpbWFyeTIpLHZhcigtLXByaW1hcnkpLCMwNmI2ZDQs'
+    'dmFyKC0tcHJpbWFyeTIpLHZhcigtLXByaW1hcnkpKSBib3JkZXItYm94O2JhY2tncm91bmQtc2l6ZToxMDAlIDEwMCUsMjAwJSAx'
+    'MDAlO2JveC1zaGFkb3c6MCA4cHggMjJweCByZ2JhKDAsMCwwLC4yOCk7YW5pbWF0aW9uOmFuQmQgNHMgbGluZWFyIGluZmluaXRl'
+    'fUBrZXlmcmFtZXMgYW5CZHt0b3tiYWNrZ3JvdW5kLXBvc2l0aW9uOjAgMCwxMDAlIDB9fS5uYXYgLmJyYW5kLXRleHR7d2hpdGUt'
+    'c3BhY2U6bm93cmFwfUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5ib3R0b20tbmF2LC5ib3R0b20tbmF2'
+    'OjphZnRlciwubmF2LC5uYXY6OmJlZm9yZSwubmF2OjphZnRlcnthbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0nKSwgKCdhdF9z'
+    'aGluZScsICfZhNmF2LnYp9mGINiy2KzYp9is2YonLCAiaHRtbCAubmF2Lm5hdnt0b3A6OHB4O21hcmdpbjo4cHggMTJweCAwO3Bh'
+    'ZGRpbmc6MTBweCAxNHB4O2JvcmRlcjoxcHggc29saWQgcmdiYSgyNTUsMjU1LDI1NSwuMik7Ym9yZGVyLXJhZGl1czoyNnB4O292'
+    'ZXJmbG93OmhpZGRlbjtiYWNrZ3JvdW5kOnJnYmEoMjAsMjYsNDMsLjYyKTstd2Via2l0LWJhY2tkcm9wLWZpbHRlcjpibHVyKDE4'
+    'cHgpO2JhY2tkcm9wLWZpbHRlcjpibHVyKDE4cHgpO2JveC1zaGFkb3c6MCAxMHB4IDI4cHggcmdiYSgwLDAsMCwuMyl9W2RhdGEt'
+    'dGhlbWU9J2xpZ2h0J10gLm5hdi5uYXZ7YmFja2dyb3VuZDpyZ2JhKDI1NSwyNTUsMjU1LC43NSk7Ym9yZGVyLWNvbG9yOnJnYmEo'
+    'MCwwLDAsLjA4KX0ubmF2OjphZnRlcntjb250ZW50OicnO3Bvc2l0aW9uOmFic29sdXRlO3BvaW50ZXItZXZlbnRzOm5vbmU7dG9w'
+    'OjA7Ym90dG9tOjA7d2lkdGg6MzUlO2xlZnQ6LTUwJTtiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCgxMDBkZWcsdHJhbnNwYXJl'
+    'bnQscmdiYSgyNTUsMjU1LDI1NSwuMTgpLHRyYW5zcGFyZW50KTt0cmFuc2Zvcm06c2tld1goLTIwZGVnKTthbmltYXRpb246YW5T'
+    'aGluZSA1cyBlYXNlLWluLW91dCBpbmZpbml0ZX1Aa2V5ZnJhbWVzIGFuU2hpbmV7MCUsNTUle2xlZnQ6LTUwJX0xMDAle2xlZnQ6'
+    'MTMwJX19Lm5hdiAuYnJhbmQtdGV4dHt3aGl0ZS1zcGFjZTpub3dyYXB9QG1lZGlhIChwcmVmZXJzLXJlZHVjZWQtbW90aW9uOnJl'
+    'ZHVjZSl7LmJvdHRvbS1uYXYsLmJvdHRvbS1uYXY6OmFmdGVyLC5uYXYsLm5hdjo6YmVmb3JlLC5uYXY6OmFmdGVye2FuaW1hdGlv'
+    'bjpub25lICFpbXBvcnRhbnR9fSIpLCAoJ2F0X2F1cm9yYScsICfYtNmB2YIg2YXYqtit2LHZgycsICJodG1sIC5uYXYubmF2e3Rv'
+    'cDo4cHg7bWFyZ2luOjhweCAxMnB4IDA7cGFkZGluZzoxMHB4IDE0cHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2Jv'
+    'cmRlci1yYWRpdXM6MjJweDtiYWNrZ3JvdW5kOnZhcigtLWNhcmQpO2JveC1zaGFkb3c6MCA4cHggMjJweCByZ2JhKDAsMCwwLC4y'
+    'NSl9Lm5hdjo6YmVmb3Jle2NvbnRlbnQ6Jyc7cG9zaXRpb246YWJzb2x1dGU7aW5zZXQ6MDt6LWluZGV4Oi0xO3BvaW50ZXItZXZl'
+    'bnRzOm5vbmU7Ym9yZGVyLXJhZGl1czppbmhlcml0O2JhY2tncm91bmQ6bGluZWFyLWdyYWRpZW50KDExMGRlZyxyZ2JhKDk5LDEw'
+    'MiwyNDEsLjM4KSxyZ2JhKDYsMTgyLDIxMiwuMykscmdiYSgyMzYsNzIsMTUzLC4zKSxyZ2JhKDk5LDEwMiwyNDEsLjM4KSk7YmFj'
+    'a2dyb3VuZC1zaXplOjMwMCUgMTAwJTthbmltYXRpb246YW5BdXIgOHMgZWFzZS1pbi1vdXQgaW5maW5pdGUgYWx0ZXJuYXRlfUBr'
+    'ZXlmcmFtZXMgYW5BdXJ7dG97YmFja2dyb3VuZC1wb3NpdGlvbjoxMDAlIDB9fS5uYXYgLmJyYW5kLXRleHR7d2hpdGUtc3BhY2U6'
+    'bm93cmFwfUBtZWRpYSAocHJlZmVycy1yZWR1Y2VkLW1vdGlvbjpyZWR1Y2Upey5ib3R0b20tbmF2LC5ib3R0b20tbmF2OjphZnRl'
+    'ciwubmF2LC5uYXY6OmJlZm9yZSwubmF2OjphZnRlcnthbmltYXRpb246bm9uZSAhaW1wb3J0YW50fX0iKSwgKCdhdF9uZW9uJywg'
+    'J9mG2YrZiNmGINmG2KfYqNi2JywgJ2h0bWwgLm5hdi5uYXZ7dG9wOjhweDttYXJnaW46OHB4IDEycHggMDtwYWRkaW5nOjEwcHgg'
+    'MTRweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLXByaW1hcnkpO2JvcmRlci1yYWRpdXM6MjBweDtiYWNrZ3JvdW5kOnZhcigtLWNh'
+    'cmQpO2FuaW1hdGlvbjphblB1bHNlIDNzIGVhc2UtaW4tb3V0IGluZmluaXRlfUBrZXlmcmFtZXMgYW5QdWxzZXswJSwxMDAle2Jv'
+    'eC1zaGFkb3c6MCAwIDZweCByZ2JhKDk5LDEwMiwyNDEsLjM1KSxpbnNldCAwIDAgOHB4IHJnYmEoOTksMTAyLDI0MSwuMTIpfTUw'
+    'JXtib3gtc2hhZG93OjAgMCAxOHB4IHJnYmEoOTksMTAyLDI0MSwuNzUpLGluc2V0IDAgMCAxNHB4IHJnYmEoOTksMTAyLDI0MSwu'
+    'MjUpfX0ubmF2IC5icmFuZC10ZXh0e3doaXRlLXNwYWNlOm5vd3JhcH1AbWVkaWEgKHByZWZlcnMtcmVkdWNlZC1tb3Rpb246cmVk'
+    'dWNlKXsuYm90dG9tLW5hdiwuYm90dG9tLW5hdjo6YWZ0ZXIsLm5hdiwubmF2OjpiZWZvcmUsLm5hdjo6YWZ0ZXJ7YW5pbWF0aW9u'
+    'Om5vbmUgIWltcG9ydGFudH19JyldCgoKZGVmIHJlZ2lzdGVyKGFwcCwgZGIsIGdldF9zZXR0aW5nLCBzZXRfc2V0dGluZywgYWRt'
+    'aW5fcmVxdWlyZWQsIHBhZ2UsIGVzYywgaXNfYWRtaW4sIGN1cnJlbnRfdXNlciwgYXVkaXQ9Tm9uZSwgbG9nPU5vbmUpOgogICAg'
+    'ZnJvbSBmbGFzayBpbXBvcnQgcmVxdWVzdCwganNvbmlmeSwgcmVkaXJlY3QsIGZsYXNoLCBSZXNwb25zZQoKICAgIGNhY2hlID0g'
+    'eyJ0IjogMCwgImNzcyI6ICIifQoKICAgIGRlZiBsb2FkX2NmZyhrZXk9Q0ZHX0tFWSk6CiAgICAgICAgdHJ5OgogICAgICAgICAg'
+    'ICByZXR1cm4gY2xlYW5fY2ZnKGpzb24ubG9hZHMoZ2V0X3NldHRpbmcoa2V5LCAiIikgb3IgInt9IikpCiAgICAgICAgZXhjZXB0'
+    'IEV4Y2VwdGlvbjoKICAgICAgICAgICAgcmV0dXJuIHt9CgogICAgZGVmIHB1Ymxpc2hlZF9jc3MoKToKICAgICAgICBub3cgPSB0'
+    'aW1lLnRpbWUoKQogICAgICAgIGlmIG5vdyAtIGNhY2hlWyJ0Il0gPiA1OgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAg'
+    'ICBjYWNoZVsiY3NzIl0gPSBidWlsZF9jc3MobG9hZF9jZmcoKSkKICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAg'
+    'ICAgICAgICAgIGNhY2hlWyJjc3MiXSA9ICIiCiAgICAgICAgICAgIGNhY2hlWyJ0Il0gPSBub3cKICAgICAgICByZXR1cm4gY2Fj'
+    'aGVbImNzcyJdCgogICAgIyAtLS0tLS0tLS0tINit2YLZhiBDU1Mg2KfZhNmF2YbYtNmI2LEg2YHZiiDZg9mEINi12YHYrdin2Kog'
+    'SFRNTCAtLS0tLS0tLS0tCiAgICBAYXBwLmFmdGVyX3JlcXVlc3QKICAgIGRlZiBfZGVzaWduZXJfaW5qZWN0KHJlc3ApOgogICAg'
+    'ICAgIHRyeToKICAgICAgICAgICAgaWYgcmVzcC5kaXJlY3RfcGFzc3Rocm91Z2ggb3IgcmVzcC5zdGF0dXNfY29kZSAhPSAyMDA6'
+    'CiAgICAgICAgICAgICAgICByZXR1cm4gcmVzcAogICAgICAgICAgICBpZiBub3QgKHJlc3AubWltZXR5cGUgb3IgIiIpLnN0YXJ0'
+    'c3dpdGgoInRleHQvaHRtbCIpOgogICAgICAgICAgICAgICAgcmV0dXJuIHJlc3AKICAgICAgICAgICAgY3NzID0gcHVibGlzaGVk'
+    'X2NzcygpCiAgICAgICAgICAgIGlmIG5vdCBjc3M6CiAgICAgICAgICAgICAgICByZXR1cm4gcmVzcAogICAgICAgICAgICBib2R5'
+    'ID0gcmVzcC5nZXRfZGF0YShhc190ZXh0PVRydWUpCiAgICAgICAgICAgIGlmICI8L2hlYWQ+IiBub3QgaW4gYm9keToKICAgICAg'
+    'ICAgICAgICAgIHJldHVybiByZXNwCiAgICAgICAgICAgIGJvZHkgPSBib2R5LnJlcGxhY2UoIjwvaGVhZD4iLCAnPHN0eWxlIGlk'
+    'PSJkei1wdWJsaXNoZWQiPiVzPC9zdHlsZT48L2hlYWQ+JyAlIGNzcywgMSkKICAgICAgICAgICAgcmVzcC5zZXRfZGF0YShib2R5'
+    'KQogICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgIGlmIGxvZzoKICAgICAgICAgICAgICAgIGxvZy5leGNlcHRp'
+    'b24oImRlc2lnbmVyIGluamVjdCBmYWlsZWQiKQogICAgICAgIHJldHVybiByZXNwCgogICAgZGVmIHNhbWVfb3JpZ2luKCk6CiAg'
+    'ICAgICAgbyA9IHJlcXVlc3QuaGVhZGVycy5nZXQoIk9yaWdpbiIpCiAgICAgICAgcmV0dXJuIChub3Qgbykgb3Igby5zcGxpdCgi'
+    'Oi8vIiwgMSlbLTFdID09IHJlcXVlc3QuaG9zdAoKICAgICMgLS0tLS0tLS0tLSBBUEkgLS0tLS0tLS0tLQogICAgQGFwcC5yb3V0'
+    'ZSgiL2FkbWluL2Rlc2lnbmVyL2NzcyIsIG1ldGhvZHM9WyJQT1NUIl0pCiAgICBAYWRtaW5fcmVxdWlyZWQKICAgIGRlZiBkZXNp'
+    'Z25lcl9jc3MoKToKICAgICAgICBpZiBub3Qgc2FtZV9vcmlnaW4oKToKICAgICAgICAgICAgcmV0dXJuIGpzb25pZnkob2s9RmFs'
+    'c2UpLCA0MDMKICAgICAgICBkYXRhID0gcmVxdWVzdC5nZXRfanNvbihzaWxlbnQ9VHJ1ZSkgb3Ige30KICAgICAgICByZXR1cm4g'
+    'anNvbmlmeShvaz1UcnVlLCBjc3M9YnVpbGRfY3NzKGRhdGEpKQoKICAgIEBhcHAucm91dGUoIi9hZG1pbi9kZXNpZ25lci9zYXZl'
+    'IiwgbWV0aG9kcz1bIlBPU1QiXSkKICAgIEBhZG1pbl9yZXF1aXJlZAogICAgZGVmIGRlc2lnbmVyX3NhdmUoKToKICAgICAgICBp'
+    'ZiBub3Qgc2FtZV9vcmlnaW4oKToKICAgICAgICAgICAgcmV0dXJuIGpzb25pZnkob2s9RmFsc2UsIGVycm9yPSJvcmlnaW4iKSwg'
+    'NDAzCiAgICAgICAgZGF0YSA9IHJlcXVlc3QuZ2V0X2pzb24oc2lsZW50PVRydWUpIG9yIHt9CiAgICAgICAgY2ZnID0gY2xlYW5f'
+    'Y2ZnKGRhdGEpCiAgICAgICAgb2xkID0gZ2V0X3NldHRpbmcoQ0ZHX0tFWSwgIiIpCiAgICAgICAgaWYgb2xkOgogICAgICAgICAg'
+    'ICBzZXRfc2V0dGluZyhQUkVWX0tFWSwgb2xkKQogICAgICAgIHNldF9zZXR0aW5nKENGR19LRVksIGpzb24uZHVtcHMoY2ZnLCBl'
+    'bnN1cmVfYXNjaWk9RmFsc2UpKQogICAgICAgIGNhY2hlWyJ0Il0gPSAwCiAgICAgICAgaWYgYXVkaXQ6CiAgICAgICAgICAgIHRy'
+    'eToKICAgICAgICAgICAgICAgIGF1ZGl0KCJkZXNpZ25lcl9zYXZlIiwgItiq2K3Yr9mK2Ksg2KrYtdmF2YrZhSDYp9mE2YXZiNmC'
+    '2LkiKQogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgcGFzcwogICAgICAgIHJldHVybiBqc29u'
+    'aWZ5KG9rPVRydWUsIHNhdmVkPWxlbihjZmcpKQoKICAgIEBhcHAucm91dGUoIi9hZG1pbi9kZXNpZ25lci9yZXNldCIsIG1ldGhv'
+    'ZHM9WyJQT1NUIl0pCiAgICBAYWRtaW5fcmVxdWlyZWQKICAgIGRlZiBkZXNpZ25lcl9yZXNldCgpOgogICAgICAgIGlmIG5vdCBz'
+    'YW1lX29yaWdpbigpOgogICAgICAgICAgICByZXR1cm4ganNvbmlmeShvaz1GYWxzZSksIDQwMwogICAgICAgIG9sZCA9IGdldF9z'
+    'ZXR0aW5nKENGR19LRVksICIiKQogICAgICAgIGlmIG9sZDoKICAgICAgICAgICAgc2V0X3NldHRpbmcoUFJFVl9LRVksIG9sZCkK'
+    'ICAgICAgICBzZXRfc2V0dGluZyhDRkdfS0VZLCAie30iKQogICAgICAgIGNhY2hlWyJ0Il0gPSAwCiAgICAgICAgcmV0dXJuIGpz'
+    'b25pZnkob2s9VHJ1ZSkKCiAgICBAYXBwLnJvdXRlKCIvYWRtaW4vZGVzaWduZXIvdW5kbyIsIG1ldGhvZHM9WyJQT1NUIl0pCiAg'
+    'ICBAYWRtaW5fcmVxdWlyZWQKICAgIGRlZiBkZXNpZ25lcl91bmRvKCk6CiAgICAgICAgaWYgbm90IHNhbWVfb3JpZ2luKCk6CiAg'
+    'ICAgICAgICAgIHJldHVybiBqc29uaWZ5KG9rPUZhbHNlKSwgNDAzCiAgICAgICAgcHJldiA9IGdldF9zZXR0aW5nKFBSRVZfS0VZ'
+    'LCAiIikKICAgICAgICBpZiBub3QgcHJldjoKICAgICAgICAgICAgcmV0dXJuIGpzb25pZnkob2s9RmFsc2UsIGVycm9yPSJub19w'
+    'cmV2IikKICAgICAgICBjdXIgPSBnZXRfc2V0dGluZyhDRkdfS0VZLCAiIikKICAgICAgICBzZXRfc2V0dGluZyhDRkdfS0VZLCBw'
+    'cmV2KQogICAgICAgIHNldF9zZXR0aW5nKFBSRVZfS0VZLCBjdXIpCiAgICAgICAgY2FjaGVbInQiXSA9IDAKICAgICAgICByZXR1'
+    'cm4ganNvbmlmeShvaz1UcnVlKQoKICAgICMgLS0tLS0tLS0tLSDYp9mE2LXZgdit2KkgLS0tLS0tLS0tLQogICAgTEFCRUxTID0g'
+    'WwogICAgICAgICgicHJpbWFyeSIsICLYp9mE2YTZiNmGINin2YTYsdim2YrYs9mKIiksICgicHJpbWFyeTIiLCAi2KfZhNmE2YjZ'
+    'hiDYp9mE2KvYp9mG2YjZiiIpLAogICAgICAgICgiZzEiLCAi2KrYr9ix2KwgMSIpLCAoImcyIiwgItiq2K/YsdisIDIiKSwgKCJn'
+    'MyIsICLYqtiv2LHYrCAzIiksCiAgICAgICAgKCJiZyIsICLYp9mE2K7ZhNmB2YrYqSIpLCAoImJnMiIsICLYrtmE2YHZitipINir'
+    '2KfZhtmK2KkiKSwgKCJjYXJkIiwgItin2YTYqNi32KfZgtin2KoiKSwgKCJjYXJkMiIsICLYqNi32KfZgtin2KogMiIpLAogICAg'
+    'ICAgICgiYm9yZGVyIiwgItin2YTYrdiv2YjYryIpLCAoInRleHQiLCAi2KfZhNmG2LUiKSwgKCJtdXRlZCIsICLZhti1INiu2KfZ'
+    'gdiqIiksCiAgICAgICAgKCJzdWNjZXNzIiwgItmG2KzYp9itIiksICgiZGFuZ2VyIiwgItiu2LfYsSIpLCAoIndhcm4iLCAi2KrZ'
+    'htio2YrZhyIpLAogICAgXQogICAgUEFHRVMgPSBbKCIvIiwgItin2YTYsdim2YrYs9mK2KkiKSwgKCIvc3RvcmUiLCAi2KfZhNmF'
+    '2KrYrNixIiksICgiL3Byb2ZpbGUiLCAi2K3Ys9in2KjZiiIpLCAoIi9zdXBwb3J0IiwgItin2YTYr9i52YUiKV0KCiAgICBAYXBw'
+    'LnJvdXRlKCIvYWRtaW4vZGVzaWduZXIiKQogICAgQGFkbWluX3JlcXVpcmVkCiAgICBkZWYgYWRtaW5fZGVzaWduZXIoKToKICAg'
+    'ICAgICBjZmcgPSBsb2FkX2NmZygpCiAgICAgICAgY3VyID0gZGljdChERUZBVUxUUykKICAgICAgICBjdXIudXBkYXRlKGNmZykK'
+    'ICAgICAgICByb3dzID0gIiIKICAgICAgICBmb3IgaywgbGFiZWwgaW4gTEFCRUxTOgogICAgICAgICAgICByb3dzICs9ICgKICAg'
+    'ICAgICAgICAgICAgICc8bGFiZWwgc3R5bGU9ImRpc3BsYXk6ZmxleDthbGlnbi1pdGVtczpjZW50ZXI7anVzdGlmeS1jb250ZW50'
+    'OnNwYWNlLWJldHdlZW47Z2FwOjEwcHg7JwogICAgICAgICAgICAgICAgJ2JhY2tncm91bmQ6dmFyKC0tYmcyKTtib3JkZXI6MXB4'
+    'IHNvbGlkIHZhcigtLWJvcmRlcik7Ym9yZGVyLXJhZGl1czoxMnB4O3BhZGRpbmc6OHB4IDEycHgiPicKICAgICAgICAgICAgICAg'
+    'ICc8c3BhbiBzdHlsZT0iZm9udC1zaXplOjEzcHgiPiVzPC9zcGFuPicKICAgICAgICAgICAgICAgICc8aW5wdXQgdHlwZT0iY29s'
+    'b3IiIGRhdGEtaz0iJXMiIHZhbHVlPSIlcyIgc3R5bGU9IndpZHRoOjQ0cHg7aGVpZ2h0OjM0cHg7Ym9yZGVyOjA7YmFja2dyb3Vu'
+    'ZDpub25lIj48L2xhYmVsPicKICAgICAgICAgICAgICAgICUgKGxhYmVsLCBrLCBlc2MoY3VyW2tdKSkKICAgICAgICAgICAgKQog'
+    'ICAgICAgIGZvbnRzID0gIiIuam9pbignPG9wdGlvbiB2YWx1ZT0iJXMiJXM+JXM8L29wdGlvbj4nICUgKGYsICIgc2VsZWN0ZWQi'
+    'IGlmIGN1clsiZm9udCJdID09IGYgZWxzZSAiIiwgZikgZm9yIGYgaW4gRk9OVFMpCiAgICAgICAgcGFnZXMgPSAiIi5qb2luKCc8'
+    'b3B0aW9uIHZhbHVlPSIlcyI+JXM8L29wdGlvbj4nICUgKHAsIG4pIGZvciBwLCBuIGluIFBBR0VTKQogICAgICAgIHByZXNldHNf'
+    'aHRtbCA9ICIiLmpvaW4oCiAgICAgICAgICAgICc8YnV0dG9uIHR5cGU9ImJ1dHRvbiIgY2xhc3M9ImR6LXByZXNldCIgZGF0YS1w'
+    'PSIlcyIgc3R5bGU9InBhZGRpbmc6MTJweCA2cHg7Ym9yZGVyLXJhZGl1czoxMnB4O2JvcmRlcjoxcHggc29saWQgdmFyKC0tYm9y'
+    'ZGVyKTsnCiAgICAgICAgICAgICdiYWNrZ3JvdW5kOmxpbmVhci1ncmFkaWVudCgxMzVkZWcsJXMsJXMsJXMpO2NvbG9yOiNmZmY7'
+    'Zm9udC13ZWlnaHQ6ODAwO2ZvbnQtc2l6ZToxMnB4O3RleHQtc2hhZG93OjAgMXB4IDNweCAjMDAwODtjdXJzb3I6cG9pbnRlciI+'
+    'JXM8L2J1dHRvbj4nCiAgICAgICAgICAgICUgKGVzYyhwaWQpLCB2WyJnMSJdLCB2WyJnMiJdLCB2WyJnMyJdLCBlc2ModlsibmFt'
+    'ZSJdKSkgZm9yIHBpZCwgdiBpbiBQUkVTRVRTLml0ZW1zKCkpCiAgICAgICAgbmF2X2h0bWwgPSAnPGJ1dHRvbiB0eXBlPSJidXR0'
+    'b24iIGNsYXNzPSJkei1uYXYiIGRhdGEtbj0ib3JpZyIgc3R5bGU9InBhZGRpbmc6MTJweCA2cHg7Ym9yZGVyLXJhZGl1czoxMnB4'
+    'O2JvcmRlcjoxcHggc29saWQgdmFyKC0tYm9yZGVyKTtiYWNrZ3JvdW5kOnZhcigtLWJnMik7Y29sb3I6dmFyKC0tdGV4dCk7Zm9u'
+    'dC13ZWlnaHQ6ODAwO2ZvbnQtc2l6ZToxMnB4O2N1cnNvcjpwb2ludGVyIj7Yp9mE2KPYtdmE2Yo8L2J1dHRvbj4nICsgIiIuam9p'
+    'bigKICAgICAgICAgICAgJzxidXR0b24gdHlwZT0iYnV0dG9uIiBjbGFzcz0iZHotbmF2IiBkYXRhLW49IiVzIiBzdHlsZT0icGFk'
+    'ZGluZzoxMnB4IDZweDtib3JkZXItcmFkaXVzOjEycHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JhY2tncm91bmQ6'
+    'dmFyKC0tY2FyZCk7Y29sb3I6dmFyKC0tdGV4dCk7Zm9udC13ZWlnaHQ6ODAwO2ZvbnQtc2l6ZToxMnB4O2N1cnNvcjpwb2ludGVy'
+    'Ij4lczwvYnV0dG9uPicKICAgICAgICAgICAgJSAoaSwgbikgZm9yIGksIG4sIGMgaW4gTkFWX1NUWUxFUykKICAgICAgICB0b3Bf'
+    'aHRtbCA9ICc8YnV0dG9uIHR5cGU9ImJ1dHRvbiIgY2xhc3M9ImR6LXRvcCIgZGF0YS1uPSJvcmlnIiBzdHlsZT0icGFkZGluZzox'
+    'MnB4IDZweDtib3JkZXItcmFkaXVzOjEycHg7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JhY2tncm91bmQ6dmFyKC0t'
+    'YmcyKTtjb2xvcjp2YXIoLS10ZXh0KTtmb250LXdlaWdodDo4MDA7Zm9udC1zaXplOjEycHg7Y3Vyc29yOnBvaW50ZXIiPtin2YTY'
+    'o9i12YTZijwvYnV0dG9uPicgKyAiIi5qb2luKAogICAgICAgICAgICAnPGJ1dHRvbiB0eXBlPSJidXR0b24iIGNsYXNzPSJkei10'
+    'b3AiIGRhdGEtbj0iJXMiIHN0eWxlPSJwYWRkaW5nOjEycHggNnB4O2JvcmRlci1yYWRpdXM6MTJweDtib3JkZXI6MXB4IHNvbGlk'
+    'IHZhcigtLWJvcmRlcik7YmFja2dyb3VuZDp2YXIoLS1jYXJkKTtjb2xvcjp2YXIoLS10ZXh0KTtmb250LXdlaWdodDo4MDA7Zm9u'
+    'dC1zaXplOjEycHg7Y3Vyc29yOnBvaW50ZXIiPiVzPC9idXR0b24+JwogICAgICAgICAgICAlIChpLCBuKSBmb3IgaSwgbiwgYyBp'
+    'biBUT1BfU1RZTEVTKQogICAgICAgIGlucCA9ICJ3aWR0aDoxMDAlO3BhZGRpbmc6MTFweDtiYWNrZ3JvdW5kOnZhcigtLWJnMik7'
+    'Y29sb3I6dmFyKC0tdGV4dCk7Ym9yZGVyOjFweCBzb2xpZCB2YXIoLS1ib3JkZXIpO2JvcmRlci1yYWRpdXM6MTBweCIKICAgICAg'
+    'ICBib2R5ID0gJycnPGRpdiBjbGFzcz0iY29udGFpbmVyIiBzdHlsZT0ibWF4LXdpZHRoOjkwMHB4Ij4KPGRpdiBjbGFzcz0ic2Vj'
+    'dGlvbi10aXRsZSI+2KfYs9iq2YjYr9mK2Ygg2KfZhNiq2LXZhdmK2YU8L2Rpdj4KPGEgaHJlZj0iL2FkbWluIiBjbGFzcz0iYnRu'
+    'IGJ0bi1naG9zdCBidG4tc20iIHN0eWxlPSJtYXJnaW4tYm90dG9tOjE0cHgiPtix2KzZiNi5PC9hPgo8ZGl2IGNsYXNzPSJjYXJk'
+    'IiBzdHlsZT0icGFkZGluZzoxMnB4O21hcmdpbi1ib3R0b206MTRweCI+CiAgPGRpdiBzdHlsZT0iZGlzcGxheTpmbGV4O2dhcDo4'
+    'cHg7bWFyZ2luLWJvdHRvbTo4cHgiPgogICAgPHNlbGVjdCBpZD0iZHpQYWdlIiBzdHlsZT0iJShpbnApcyI+JShwYWdlcylzPC9z'
+    'ZWxlY3Q+CiAgICA8YnV0dG9uIGNsYXNzPSJidG4gYnRuLXNtIiBpZD0iZHpSZWxvYWQiIHR5cGU9ImJ1dHRvbiI+2KrYrdiv2YrY'
+    'qzwvYnV0dG9uPgogIDwvZGl2PgogIDxpZnJhbWUgaWQ9ImR6RnJhbWUiIHNyYz0iLyIgc3R5bGU9IndpZHRoOjEwMCUlO2hlaWdo'
+    'dDozNjBweDtib3JkZXI6MXB4IHNvbGlkIHZhcigtLWJvcmRlcik7Ym9yZGVyLXJhZGl1czoxMnB4O2JhY2tncm91bmQ6IzAwMCI+'
+    'PC9pZnJhbWU+CjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIiBzdHlsZT0icGFkZGluZzoxNHB4O21hcmdpbi1ib3R0b206MTRweCI+'
+    'CiAgPGgzIHN0eWxlPSJtYXJnaW4tYm90dG9tOjEwcHgiPtir2YrZhdin2Kog2KzYp9mH2LLYqSAo2YTZhNmF2YjZgti5INmD2KfZ'
+    'hdmEKTwvaDM+CiAgPGRpdiBzdHlsZT0iZGlzcGxheTpncmlkO2dyaWQtdGVtcGxhdGUtY29sdW1uczpyZXBlYXQoYXV0by1maXQs'
+    'bWlubWF4KDExMHB4LDFmcikpO2dhcDo4cHgiPiUocHJlc2V0c19odG1sKXM8L2Rpdj4KICA8cCBzdHlsZT0iZm9udC1zaXplOjEx'
+    'cHg7Y29sb3I6dmFyKC0tbXV0ZWQpO21hcmdpbi10b3A6OHB4Ij7Yp9iu2KrYsSDYq9mK2YXYp9mLINmE2KrYsdin2Ycg2YHZiiDY'
+    'p9mE2YXYudin2YrZhtip2Iwg2KvZhSDYp9i22LrYtyDCq9it2YHYuCDZiNmG2LTYscK7INmE2YrYuNmH2LEg2YTZhNis2YXZiti5'
+    'LjwvcD4KPC9kaXY+CjxkaXYgY2xhc3M9ImNhcmQiIHN0eWxlPSJwYWRkaW5nOjE0cHg7bWFyZ2luLWJvdHRvbToxNHB4Ij4KICA8'
+    'aDMgc3R5bGU9Im1hcmdpbi1ib3R0b206MTBweCI+2KfZhNij2YTZiNin2YY8L2gzPgogIDxkaXYgc3R5bGU9ImRpc3BsYXk6Z3Jp'
+    'ZDtncmlkLXRlbXBsYXRlLWNvbHVtbnM6cmVwZWF0KGF1dG8tZml0LG1pbm1heCgyMDBweCwxZnIpKTtnYXA6OHB4Ij4lKHJvd3Mp'
+    'czwvZGl2PgogIDxwIHN0eWxlPSJmb250LXNpemU6MTFweDtjb2xvcjp2YXIoLS1tdXRlZCk7bWFyZ2luLXRvcDo4cHgiPtij2YTZ'
+    'iNin2YYg2KfZhNiu2YTZgdmK2Kkg2YjYp9mE2YbYtSDYqtmP2LfYqNmO2ZHZgiDYudmE2Ykg2KfZhNir2YrZhSDYp9mE2K/Yp9mD'
+    '2YYg2YHZgti32Iwg2YjYp9mE2KvZitmFINin2YTZgdin2KrYrSDZitio2YLZiSDZg9mF2Kcg2YfZiC48L3A+CjwvZGl2Pgo8ZGl2'
+    'IGNsYXNzPSJjYXJkIiBzdHlsZT0icGFkZGluZzoxNHB4O21hcmdpbi1ib3R0b206MTRweCI+CiAgPGgzIHN0eWxlPSJtYXJnaW4t'
+    'Ym90dG9tOjEwcHgiPtin2YTYtNix2YrYtyDYp9mE2LPZgdmE2Yo8L2gzPgogIDxkaXYgc3R5bGU9ImRpc3BsYXk6Z3JpZDtncmlk'
+    'LXRlbXBsYXRlLWNvbHVtbnM6cmVwZWF0KGF1dG8tZml0LG1pbm1heCg5MHB4LDFmcikpO2dhcDo4cHgiPiUobmF2X2h0bWwpczwv'
+    'ZGl2PgogIDxwIHN0eWxlPSJmb250LXNpemU6MTFweDtjb2xvcjp2YXIoLS1tdXRlZCk7bWFyZ2luLXRvcDo4cHgiPtin2K7Yqtix'
+    'INi02YPZhNin2Ysg2YTYqtix2KfZhyDZgdmKINin2YTZhdi52KfZitmG2KnYjCDCq9in2YTYo9i12YTZisK7INmK2LHYrNmR2Lkg'
+    '2KfZhNi02LHZiti3INin2YTZgtiv2YrZhdiMINir2YUgwqvYrdmB2Lgg2YjZhti02LHCuyDZhNiq2LfYqNmK2YLZhyDYudmE2Ykg'
+    '2KfZhNis2YXZiti5LjwvcD4KPC9kaXY+CjxkaXYgY2xhc3M9ImNhcmQiIHN0eWxlPSJwYWRkaW5nOjE0cHg7bWFyZ2luLWJvdHRv'
+    'bToxNHB4Ij4KICA8aDMgc3R5bGU9Im1hcmdpbi1ib3R0b206MTBweCI+2KfZhNi02LHZiti3INin2YTYudmE2YjZijwvaDM+CiAg'
+    'PGRpdiBzdHlsZT0iZGlzcGxheTpncmlkO2dyaWQtdGVtcGxhdGUtY29sdW1uczpyZXBlYXQoYXV0by1maXQsbWlubWF4KDkwcHgs'
+    'MWZyKSk7Z2FwOjhweCI+JSh0b3BfaHRtbClzPC9kaXY+CiAgPHAgc3R5bGU9ImZvbnQtc2l6ZToxMXB4O2NvbG9yOnZhcigtLW11'
+    'dGVkKTttYXJnaW4tdG9wOjhweCI+wqvYp9mE2KPYtdmE2YrCuyDZitix2KzZkdi5INin2YTYtNix2YrYtyDYp9mE2LnZhNmI2Yog'
+    '2KfZhNmC2K/ZitmF2Iwg2KvZhSDCq9it2YHYuCDZiNmG2LTYscK7INmE2KrYt9io2YrZgtmHINi52YTZiSDYp9mE2KzZhdmK2Lku'
+    'PC9wPgo8L2Rpdj4KPGRpdiBjbGFzcz0iY2FyZCIgc3R5bGU9InBhZGRpbmc6MTRweDttYXJnaW4tYm90dG9tOjE0cHg7ZGlzcGxh'
+    'eTpncmlkO2dhcDoxMHB4Ij4KICA8aDM+2KfZhNi02YPZhDwvaDM+CiAgPGxhYmVsPtin2LPYqtiv2KfYsdipINin2YTYstmI2KfZ'
+    'itinOiA8YiBpZD0iZHpSdiI+JShyYWRpdXMpczwvYj4KICAgIDxpbnB1dCB0eXBlPSJyYW5nZSIgaWQ9ImR6UmFkaXVzIiBtaW49'
+    'IjAiIG1heD0iMzIiIHZhbHVlPSIlKHJudW0pcyIgc3R5bGU9IndpZHRoOjEwMCUlIj48L2xhYmVsPgogIDxsYWJlbD7Yp9mE2K7Y'
+    'tyA8c2VsZWN0IGlkPSJkekZvbnQiIHN0eWxlPSIlKGlucClzIj4lKGZvbnRzKXM8L3NlbGVjdD48L2xhYmVsPgogIDxsYWJlbD5D'
+    'U1Mg2YXYrti12LUgKNin2K7YqtmK2KfYsdmK2Iwg2YrZj9i52LHYtiDZgdmKINin2YTZhdi52KfZitmG2Kkg2YXYqNin2LTYsdip'
+    'KQogICAgPHRleHRhcmVhIGlkPSJkekNzcyIgcm93cz0iNSIgc3R5bGU9IiUoaW5wKXM7Zm9udC1mYW1pbHk6bW9ub3NwYWNlO2Rp'
+    'cmVjdGlvbjpsdHIiIHBsYWNlaG9sZGVyPSIuY2FyZHtib3gtc2hhZG93OjAgNHB4IDIwcHggIzAwMDZ9Ij4lKGNzcylzPC90ZXh0'
+    'YXJlYT48L2xhYmVsPgo8L2Rpdj4KPGRpdiBjbGFzcz0iY2FyZCIgc3R5bGU9InBhZGRpbmc6MTRweDtkaXNwbGF5OmdyaWQ7Z2Fw'
+    'OjEwcHgiPgogIDxkaXYgc3R5bGU9ImRpc3BsYXk6ZmxleDtnYXA6OHB4O2ZsZXgtd3JhcDp3cmFwIj4KICAgIDxidXR0b24gY2xh'
+    'c3M9ImJ0biIgaWQ9ImR6U2F2ZSIgdHlwZT0iYnV0dG9uIiBzdHlsZT0iZmxleDoxIj7YrdmB2Lgg2YjZhti02LE8L2J1dHRvbj4K'
+    'ICAgIDxidXR0b24gY2xhc3M9ImJ0biBidG4tZ2hvc3QiIGlkPSJkelVuZG8iIHR5cGU9ImJ1dHRvbiIgc3R5bGU9ImZsZXg6MSI+'
+    '2KrYsdin2KzYuSDZhNmE2YbYs9iu2Kkg2KfZhNiz2KfYqNmC2Kk8L2J1dHRvbj4KICAgIDxidXR0b24gY2xhc3M9ImJ0biBidG4t'
+    'Z2hvc3QiIGlkPSJkelJlc2V0IiB0eXBlPSJidXR0b24iIHN0eWxlPSJmbGV4OjEiPtin2YTYp9mB2KrYsdin2LbZijwvYnV0dG9u'
+    'PgogIDwvZGl2PgogIDxkaXYgc3R5bGU9ImRpc3BsYXk6ZmxleDtnYXA6OHB4O2ZsZXgtd3JhcDp3cmFwIj4KICAgIDxidXR0b24g'
+    'Y2xhc3M9ImJ0biBidG4tZ2hvc3QgYnRuLXNtIiBpZD0iZHpDb3B5IiB0eXBlPSJidXR0b24iIHN0eWxlPSJmbGV4OjEiPtmG2LPY'
+    'riDYp9mE2KXYudiv2KfYr9in2Ko8L2J1dHRvbj4KICAgIDxidXR0b24gY2xhc3M9ImJ0biBidG4tZ2hvc3QgYnRuLXNtIiBpZD0i'
+    'ZHpQYXN0ZSIgdHlwZT0iYnV0dG9uIiBzdHlsZT0iZmxleDoxIj7ZhNi12YIg2KXYudiv2KfYr9in2Ko8L2J1dHRvbj4KICA8L2Rp'
+    'dj4KICA8ZGl2IGlkPSJkek1zZyIgc3R5bGU9ImZvbnQtc2l6ZToxM3B4O2NvbG9yOnZhcigtLW11dGVkKSI+PC9kaXY+CjwvZGl2'
+    'Pgo8L2Rpdj4KPHNjcmlwdD4KKGZ1bmN0aW9uKCl7CiAgdmFyIERFRj0lKGRlZnMpcywgc3RhdGU9JShzdGF0ZSlzLCBQUkU9JShw'
+    'cmVzZXRzKXMsIHRtcj1udWxsOwogIHZhciBmcmFtZT1kb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpGcmFtZScpLCBtc2c9ZG9j'
+    'dW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6TXNnJyk7CiAgZnVuY3Rpb24gc2F5KHQsb2spe21zZy50ZXh0Q29udGVudD10O21zZy5z'
+    'dHlsZS5jb2xvcj1vaz09PWZhbHNlPyd2YXIoLS1kYW5nZXIpJzoob2s/J3ZhcigtLXN1Y2Nlc3MpJzondmFyKC0tbXV0ZWQpJyk7'
+    'fQogIGZ1bmN0aW9uIGNvbGxlY3QoKXsKICAgIHZhciBvPXt9OwogICAgZG9jdW1lbnQucXVlcnlTZWxlY3RvckFsbCgnW2RhdGEt'
+    'a10nKS5mb3JFYWNoKGZ1bmN0aW9uKGkpe29baS5kYXRhc2V0LmtdPWkudmFsdWU7fSk7CiAgICBvLnJhZGl1cz1kb2N1bWVudC5n'
+    'ZXRFbGVtZW50QnlJZCgnZHpSYWRpdXMnKS52YWx1ZSsncHgnOwogICAgby5mb250PWRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdk'
+    'ekZvbnQnKS52YWx1ZTsKICAgIG8uZXh0cmFfY3NzPWRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkekNzcycpLnZhbHVlOwogICAg'
+    'cmV0dXJuIG87CiAgfQogIGZ1bmN0aW9uIGFwcGx5KG8pewogICAgZG9jdW1lbnQucXVlcnlTZWxlY3RvckFsbCgnW2RhdGEta10n'
+    'KS5mb3JFYWNoKGZ1bmN0aW9uKGkpe2lmKG9baS5kYXRhc2V0LmtdKWkudmFsdWU9b1tpLmRhdGFzZXQua107fSk7CiAgICBpZihv'
+    'LnJhZGl1cyl7ZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UmFkaXVzJykudmFsdWU9cGFyc2VJbnQoby5yYWRpdXMpO2RvY3Vt'
+    'ZW50LmdldEVsZW1lbnRCeUlkKCdkelJ2JykudGV4dENvbnRlbnQ9by5yYWRpdXM7fQogICAgaWYoby5mb250KWRvY3VtZW50Lmdl'
+    'dEVsZW1lbnRCeUlkKCdkekZvbnQnKS52YWx1ZT1vLmZvbnQ7CiAgICBpZih0eXBlb2Ygby5leHRyYV9jc3M9PT0nc3RyaW5nJylk'
+    'b2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpDc3MnKS52YWx1ZT1vLmV4dHJhX2NzczsKICB9CiAgZnVuY3Rpb24gcG9zdCh1cmws'
+    'ZGF0YSl7cmV0dXJuIGZldGNoKHVybCx7bWV0aG9kOidQT1NUJyxoZWFkZXJzOnsnQ29udGVudC1UeXBlJzonYXBwbGljYXRpb24v'
+    'anNvbid9LGNyZWRlbnRpYWxzOidzYW1lLW9yaWdpbicsYm9keTpKU09OLnN0cmluZ2lmeShkYXRhfHx7fSl9KS50aGVuKGZ1bmN0'
+    'aW9uKHIpe3JldHVybiByLmpzb24oKTt9KTt9CiAgZnVuY3Rpb24gcHJldmlldygpewogICAgY2xlYXJUaW1lb3V0KHRtcik7CiAg'
+    'ICB0bXI9c2V0VGltZW91dChmdW5jdGlvbigpewogICAgICBwb3N0KCcvYWRtaW4vZGVzaWduZXIvY3NzJyxjb2xsZWN0KCkpLnRo'
+    'ZW4oZnVuY3Rpb24oail7CiAgICAgICAgaWYoIWoub2spcmV0dXJuOwogICAgICAgIHRyeXsKICAgICAgICAgIHZhciBkPWZyYW1l'
+    'LmNvbnRlbnREb2N1bWVudCwgcz1kLmdldEVsZW1lbnRCeUlkKCdkei1saXZlJyk7CiAgICAgICAgICBpZighcyl7cz1kLmNyZWF0'
+    'ZUVsZW1lbnQoJ3N0eWxlJyk7cy5pZD0nZHotbGl2ZSc7ZC5oZWFkLmFwcGVuZENoaWxkKHMpO30KICAgICAgICAgIHMudGV4dENv'
+    'bnRlbnQ9ai5jc3M7CiAgICAgICAgfWNhdGNoKGUpe3NheSgn2KrYudiw2ZHYsdiqINin2YTZhdi52KfZitmG2Kkg2KfZhNit2YrY'
+    'qdiMINin2LbYuti3INiq2K3Yr9mK2KsnLGZhbHNlKTt9CiAgICAgIH0pOwogICAgfSwyNTApOwogIH0KICBkb2N1bWVudC5xdWVy'
+    'eVNlbGVjdG9yQWxsKCdbZGF0YS1rXScpLmZvckVhY2goZnVuY3Rpb24oaSl7aS5hZGRFdmVudExpc3RlbmVyKCdpbnB1dCcscHJl'
+    'dmlldyk7fSk7CiAgZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UmFkaXVzJykuYWRkRXZlbnRMaXN0ZW5lcignaW5wdXQnLGZ1'
+    'bmN0aW9uKCl7ZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UnYnKS50ZXh0Q29udGVudD10aGlzLnZhbHVlKydweCc7cHJldmll'
+    'dygpO30pOwogIGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkekZvbnQnKS5hZGRFdmVudExpc3RlbmVyKCdjaGFuZ2UnLHByZXZp'
+    'ZXcpOwogIGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkekNzcycpLmFkZEV2ZW50TGlzdGVuZXIoJ2lucHV0JyxwcmV2aWV3KTsK'
+    'ICBmcmFtZS5hZGRFdmVudExpc3RlbmVyKCdsb2FkJyxwcmV2aWV3KTsKICBkb2N1bWVudC5xdWVyeVNlbGVjdG9yQWxsKCcuZHot'
+    'cHJlc2V0JykuZm9yRWFjaChmdW5jdGlvbihiKXtiLmFkZEV2ZW50TGlzdGVuZXIoJ2NsaWNrJyxmdW5jdGlvbigpe3ZhciBwPVBS'
+    'RVt0aGlzLmRhdGFzZXQucF07aWYoIXApcmV0dXJuO2FwcGx5KHApO3ByZXZpZXcoKTtzYXkoJ9iq2YUg2KfYrtiq2YrYp9ixINir'
+    '2YrZhSDCqycrcC5uYW1lKyfCuyDigJQg2KfYtti62Lcg2K3Zgdi4INmI2YbYtNixINmE2KrYt9io2YrZgtmHINi52YTZiSDYp9mE'
+    '2YXZiNmC2LknLHRydWUpO30pO30pOwogIHZhciBOQVZTPSUobmF2cylzOwogIGZ1bmN0aW9uIHJtTmF2KHYpe3ZhciBhPXYuaW5k'
+    'ZXhPZignLypOQVYqLycpLGI9di5pbmRleE9mKCcvKkVORE5BViovJyk7aWYoYTwwfHxiPGEpcmV0dXJuIHY7cmV0dXJuICh2LnNs'
+    'aWNlKDAsYSkrdi5zbGljZShiKzEwKSkudHJpbSgpO30KICBkb2N1bWVudC5xdWVyeVNlbGVjdG9yQWxsKCcuZHotbmF2JykuZm9y'
+    'RWFjaChmdW5jdGlvbihidG4pe2J0bi5hZGRFdmVudExpc3RlbmVyKCdjbGljaycsZnVuY3Rpb24oKXsKICAgIHZhciB0YT1kb2N1'
+    'bWVudC5nZXRFbGVtZW50QnlJZCgnZHpDc3MnKSwgaWQ9dGhpcy5kYXRhc2V0Lm4sIGJhc2U9cm1OYXYodGEudmFsdWUpLCBjc3M9'
+    'aWQ9PT0nb3JpZyc/Jyc6TkFWU1tpZF07CiAgICB0YS52YWx1ZT0oYmFzZSsoY3NzP1N0cmluZy5mcm9tQ2hhckNvZGUoMTApKycv'
+    'Kk5BViovJytjc3MrJy8qRU5ETkFWKi8nOicnKSkudHJpbSgpOwogICAgdGEuZGlzcGF0Y2hFdmVudChuZXcgRXZlbnQoJ2lucHV0'
+    'JykpOwogICAgc2F5KGlkPT09J29yaWcnPyfYsdis2Lkg2KfZhNi02LHZiti3INin2YTYo9i12YTZiiDZgdmKINin2YTZhdi52KfZ'
+    'itmG2KnYjCDYp9i22LrYtyDYrdmB2Lgg2YjZhti02LEnOifYqtmFINin2K7YqtmK2KfYsSDYp9mE2LTYsdmK2LfYjCDYp9i22LrY'
+    'tyDYrdmB2Lgg2YjZhti02LEg2YTYqti32KjZitmC2YcnLHRydWUpOwogIH0pO30pOwogIHZhciBUT1BTPSUodG9wcylzOwogIGZ1'
+    'bmN0aW9uIHJtVG9wKHYpe3ZhciBhPXYuaW5kZXhPZignLypUT1AqLycpLGI9di5pbmRleE9mKCcvKkVORFRPUCovJyk7aWYoYTww'
+    'fHxiPGEpcmV0dXJuIHY7cmV0dXJuICh2LnNsaWNlKDAsYSkrdi5zbGljZShiKzEwKSkudHJpbSgpO30KICBkb2N1bWVudC5xdWVy'
+    'eVNlbGVjdG9yQWxsKCcuZHotdG9wJykuZm9yRWFjaChmdW5jdGlvbihidG4pe2J0bi5hZGRFdmVudExpc3RlbmVyKCdjbGljaycs'
+    'ZnVuY3Rpb24oKXsKICAgIHZhciB0YT1kb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpDc3MnKSwgaWQ9dGhpcy5kYXRhc2V0Lm4s'
+    'IGJhc2U9cm1Ub3AodGEudmFsdWUpLCBjc3M9aWQ9PT0nb3JpZyc/Jyc6VE9QU1tpZF07CiAgICB0YS52YWx1ZT0oYmFzZSsoY3Nz'
+    'P1N0cmluZy5mcm9tQ2hhckNvZGUoMTApKycvKlRPUCovJytjc3MrJy8qRU5EVE9QKi8nOicnKSkudHJpbSgpOwogICAgdGEuZGlz'
+    'cGF0Y2hFdmVudChuZXcgRXZlbnQoJ2lucHV0JykpOwogICAgc2F5KGlkPT09J29yaWcnPyfYsdis2Lkg2KfZhNi02LHZiti3INin'
+    '2YTYudmE2YjZiiDYp9mE2KPYtdmE2Yog2YHZiiDYp9mE2YXYudin2YrZhtip2Iwg2KfYtti62Lcg2K3Zgdi4INmI2YbYtNixJzon'
+    '2KrZhSDYp9iu2KrZitin2LEg2KfZhNi02LHZiti3INin2YTYudmE2YjZitiMINin2LbYuti3INit2YHYuCDZiNmG2LTYsSDZhNiq'
+    '2LfYqNmK2YLZhycsdHJ1ZSk7CiAgfSk7fSk7CiAgZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UGFnZScpLmFkZEV2ZW50TGlz'
+    'dGVuZXIoJ2NoYW5nZScsZnVuY3Rpb24oKXtmcmFtZS5zcmM9dGhpcy52YWx1ZTt9KTsKICBkb2N1bWVudC5nZXRFbGVtZW50QnlJ'
+    'ZCgnZHpSZWxvYWQnKS5hZGRFdmVudExpc3RlbmVyKCdjbGljaycsZnVuY3Rpb24oKXtmcmFtZS5jb250ZW50V2luZG93LmxvY2F0'
+    'aW9uLnJlbG9hZCgpO30pOwogIGRvY3VtZW50LmdldEVsZW1lbnRCeUlkKCdkelNhdmUnKS5hZGRFdmVudExpc3RlbmVyKCdjbGlj'
+    'aycsZnVuY3Rpb24oKXsKICAgIHBvc3QoJy9hZG1pbi9kZXNpZ25lci9zYXZlJyxjb2xsZWN0KCkpLnRoZW4oZnVuY3Rpb24oail7'
+    'c2F5KGoub2s/J9iq2YUg2KfZhNit2YHYuCDZiNin2YTZhti02LEg4pyFJzon2YHYtNmEINin2YTYrdmB2LgnLCEhai5vayk7fSku'
+    'Y2F0Y2goZnVuY3Rpb24oKXtzYXkoJ9mB2LTZhCDYp9mE2KfYqti12KfZhCcsZmFsc2UpO30pOwogIH0pOwogIGRvY3VtZW50Lmdl'
+    'dEVsZW1lbnRCeUlkKCdkelVuZG8nKS5hZGRFdmVudExpc3RlbmVyKCdjbGljaycsZnVuY3Rpb24oKXsKICAgIHBvc3QoJy9hZG1p'
+    'bi9kZXNpZ25lci91bmRvJykudGhlbihmdW5jdGlvbihqKXtpZihqLm9rKXtzYXkoJ9iq2YXYqiDYp9mE2LnZiNiv2Kkg2YTZhNmG'
+    '2LPYrtipINin2YTYs9in2KjZgtip2Iwg2K3Yr9mR2Ksg2KfZhNi12YHYrdipJyx0cnVlKTt9ZWxzZXtzYXkoJ9mE2Kcg2KrZiNis'
+    '2K8g2YbYs9iu2Kkg2LPYp9io2YLYqScsZmFsc2UpO319KTsKICB9KTsKICBkb2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpSZXNl'
+    'dCcpLmFkZEV2ZW50TGlzdGVuZXIoJ2NsaWNrJyxmdW5jdGlvbigpewogICAgaWYoIWNvbmZpcm0oJ9il2LHYrNin2Lkg2KfZhNiq'
+    '2LXZhdmK2YUg2KfZhNin2YHYqtix2KfYttmKINmE2YTYrNmF2YrYudifJykpcmV0dXJuOwogICAgcG9zdCgnL2FkbWluL2Rlc2ln'
+    'bmVyL3Jlc2V0JykudGhlbihmdW5jdGlvbihqKXtpZihqLm9rKXthcHBseShERUYpO3NheSgn2KrZhSDYp9mE2LHYrNmI2Lkg2YTZ'
+    'hNin2YHYqtix2KfYttmKJyx0cnVlKTtmcmFtZS5jb250ZW50V2luZG93LmxvY2F0aW9uLnJlbG9hZCgpO319KTsKICB9KTsKICBk'
+    'b2N1bWVudC5nZXRFbGVtZW50QnlJZCgnZHpDb3B5JykuYWRkRXZlbnRMaXN0ZW5lcignY2xpY2snLGZ1bmN0aW9uKCl7CiAgICB2'
+    'YXIgdD1KU09OLnN0cmluZ2lmeShjb2xsZWN0KCkpOwogICAgKG5hdmlnYXRvci5jbGlwYm9hcmQ/bmF2aWdhdG9yLmNsaXBib2Fy'
+    'ZC53cml0ZVRleHQodCk6UHJvbWlzZS5yZWplY3QoKSkudGhlbihmdW5jdGlvbigpe3NheSgn2KrZhSDYp9mE2YbYs9iuJyx0cnVl'
+    'KTt9KS5jYXRjaChmdW5jdGlvbigpe3Byb21wdCgn2KfZhtiz2K4g2KfZhNil2LnYr9in2K/Yp9iqOicsdCk7fSk7CiAgfSk7CiAg'
+    'ZG9jdW1lbnQuZ2V0RWxlbWVudEJ5SWQoJ2R6UGFzdGUnKS5hZGRFdmVudExpc3RlbmVyKCdjbGljaycsZnVuY3Rpb24oKXsKICAg'
+    'IHZhciB0PXByb21wdCgn2KfZhNi12YIg2KfZhNil2LnYr9in2K/Yp9iqINmH2YbYpzonKTsgaWYoIXQpcmV0dXJuOwogICAgdHJ5'
+    'e2FwcGx5KEpTT04ucGFyc2UodCkpO3ByZXZpZXcoKTtzYXkoJ9iq2YUg2KfZhNiq2LfYqNmK2YIg2LnZhNmJINin2YTZhdi52KfZ'
+    'itmG2KnYjCDYp9i22LrYtyDYrdmB2Lgg2YTZhNmG2LTYsScsdHJ1ZSk7fWNhdGNoKGUpe3NheSgn2KXYudiv2KfYr9in2Kog2LrZ'
+    'itixINi12KfZhNit2KknLGZhbHNlKTt9CiAgfSk7Cn0pKCk7Cjwvc2NyaXB0PicnJyAlIHsKICAgICAgICAgICAgImlucCI6IGlu'
+    'cCwgInBhZ2VzIjogcGFnZXMsICJyb3dzIjogcm93cywgImZvbnRzIjogZm9udHMsICJwcmVzZXRzX2h0bWwiOiBwcmVzZXRzX2h0'
+    'bWwsCiAgICAgICAgICAgICJwcmVzZXRzIjoganNvbi5kdW1wcyhQUkVTRVRTLCBlbnN1cmVfYXNjaWk9RmFsc2UpLnJlcGxhY2Uo'
+    'IjwiLCAiXFx1MDAzYyIpLAogICAgICAgICAgICAicmFkaXVzIjogZXNjKGN1clsicmFkaXVzIl0pLCAicm51bSI6IGludChjdXJb'
+    'InJhZGl1cyJdLnJlcGxhY2UoInB4IiwgIiIpKSwKICAgICAgICAgICAgImNzcyI6IGVzYyhjdXJbImV4dHJhX2NzcyJdKSwKICAg'
+    'ICAgICAgICAgIm5hdl9odG1sIjogbmF2X2h0bWwsCiAgICAgICAgICAgICJ0b3BfaHRtbCI6IHRvcF9odG1sLAogICAgICAgICAg'
+    'ICAidG9wcyI6IGpzb24uZHVtcHMoe2k6IGMgZm9yIGksIG4sIGMgaW4gVE9QX1NUWUxFU30sIGVuc3VyZV9hc2NpaT1GYWxzZSku'
+    'cmVwbGFjZSgiPCIsICJcdTAwM2MiKSwKICAgICAgICAgICAgIm5hdnMiOiBqc29uLmR1bXBzKHtpOiBjIGZvciBpLCBuLCBjIGlu'
+    'IE5BVl9TVFlMRVN9LCBlbnN1cmVfYXNjaWk9RmFsc2UpLnJlcGxhY2UoIjwiLCAiXHUwMDNjIiksCiAgICAgICAgICAgICJkZWZz'
+    'IjoganNvbi5kdW1wcyhERUZBVUxUUywgZW5zdXJlX2FzY2lpPUZhbHNlKS5yZXBsYWNlKCI8IiwgIlxcdTAwM2MiKSwKICAgICAg'
+    'ICAgICAgInN0YXRlIjoganNvbi5kdW1wcyhjZmcsIGVuc3VyZV9hc2NpaT1GYWxzZSkucmVwbGFjZSgiPCIsICJcXHUwMDNjIiks'
+    'CiAgICAgICAgfQogICAgICAgIHJldHVybiBwYWdlKCJhZG1pbl9kZXNpZ25lciIsIGJvZHk9Ym9keSkKCiAgICBpZiBsb2c6CiAg'
+    'ICAgICAgbG9nLmluZm8oImRlc2lnbmVyX2V4dDog2KrZhSDYqtiz2KzZitmEINin2LPYqtmI2K/ZitmIINin2YTYqti12YXZitmF'
+    'IikKCiMgTkFWQ0xFQU4KCiMgTkFWQUREMQoKIyBOQVZXT1cKCiMgTkFWV09XMgoKIyBOQVZXQVZFCgojIE5BVldBVkU2CgojIE5B'
+    'VkZJTkFMCgojIE5BVk5PVENICgojIE5BVlBSTzIKCiMgTkFWUFJPMwoKIyBOQVZQUk80CgojIE5BVkFOSU0xCg=='
 ).decode('utf-8')
     _dz = _dz_types.ModuleType('designer_ext')
     _dz.__file__ = __file__
@@ -15566,6 +15267,8 @@ def _vault_autorestore():
     if n == 0:
         r = _vault_restore()
         log.warning("[VAULT] موقع بلا مستخدمين: استعادة تلقائية من الخزنة: %s", r)
+        if not r.get("ok") or not r.get("added"):
+            _vx_autorestore()
 
 
 def _vault_loop():
@@ -15577,6 +15280,7 @@ def _vault_loop():
     while not _VAULT["stop"]:
         try:
             _vault_snapshot()
+            _vx_tick()
         except Exception:
             log.exception("[VAULT] snapshot")
         time.sleep(60)
@@ -15590,6 +15294,265 @@ def _vault_start():
     _VAULT["started"] = True
     threading.Thread(target=_vault_loop, daemon=True, name="vault").start()
     log.info("[VAULT] تم تشغيل خزنة الحسابات")
+
+
+# VAULT_REMOTE_V15
+# نسخة الحسابات (vault/accounts.json) تنشفّر وتنرفع لشات تيليجرام (BACKUP_BOT_TOKEN + BACKUP_CHAT_ID) وتنثبّت (pin).
+# لو الداتابيز والملف المحلي ضاعوا (استضافة جديدة) ترجع الحسابات تلقائياً من آخر نسخة مثبّتة.
+# مفتاح التشفير: متغير البيئة MATARI_VAULT_KEY (أو MATARI_SECRET). بدونه ما يتم أي رفع.
+import zlib as _vz
+_VX = {"last_attempt": 0, "uploaded_digest": "", "uploaded_at": "", "remote_n": None, "note": "", "restored": ""}
+_VX_MAGIC = b"MVLT1"
+
+
+def _vx_secret():
+    return os.environ.get("MATARI_VAULT_KEY") or os.environ.get("MATARI_SECRET") or ""
+
+
+def _vx_keys(secret, salt):
+    k = _vh.pbkdf2_hmac("sha256", secret.encode("utf-8"), salt, 200000, 64)
+    return k[:32], k[32:]
+
+
+def _vx_xor(data, enc_key, nonce):
+    n = len(data)
+    if n == 0:
+        return b""
+    ks = bytearray()
+    i = 0
+    while len(ks) < n:
+        ks += _hmac.new(enc_key, nonce + i.to_bytes(8, "big"), _vh.sha256).digest()
+        i += 1
+    return (int.from_bytes(data, "big") ^ int.from_bytes(bytes(ks[:n]), "big")).to_bytes(n, "big")
+
+
+def _vx_enc(plain, secret):
+    salt, nonce = os.urandom(16), os.urandom(16)
+    ek, mk = _vx_keys(secret, salt)
+    ct = _vx_xor(_vz.compress(plain, 6), ek, nonce)
+    head = _VX_MAGIC + salt + nonce + ct
+    return head + _hmac.new(mk, head, _vh.sha256).digest()
+
+
+def _vx_dec(blob, secret):
+    try:
+        if len(blob) < 5 + 16 + 16 + 32 or blob[:5] != _VX_MAGIC:
+            return None
+        salt, nonce = blob[5:21], blob[21:37]
+        ct, tag = blob[37:-32], blob[-32:]
+        ek, mk = _vx_keys(secret, salt)
+        if not _hmac.compare_digest(tag, _hmac.new(mk, blob[:-32], _vh.sha256).digest()):
+            return None
+        return _vz.decompressobj().decompress(_vx_xor(ct, ek, nonce), 200 * 1024 * 1024)
+    except Exception:
+        return None
+
+
+def _vx_api():
+    return (os.environ.get("MATARI_TG_API") or "https://api.telegram.org").rstrip("/")
+
+
+def _vx_tg(token, method, fields=None, fname=None, fbytes=None):
+    import urllib.request
+    url = _vx_api() + "/bot" + token + "/" + method
+    boundary = "----vx" + secrets.token_hex(12)
+    body = b""
+    for k, v in (fields or {}).items():
+        body += ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + k + "\"\r\n\r\n" + str(v) + "\r\n").encode("utf-8")
+    if fbytes is not None:
+        body += ("--" + boundary + "\r\nContent-Disposition: form-data; name=\"document\"; filename=\"" + fname +
+                 "\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode("utf-8") + fbytes + b"\r\n"
+    body += ("--" + boundary + "--\r\n").encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            d = _vj.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        raise RuntimeError(str(e).replace(token, "***")[:200])
+    if not d.get("ok"):
+        raise RuntimeError("telegram: " + str(d.get("description", ""))[:150])
+    return d["result"]
+
+
+def _vx_download(token, file_path):
+    import urllib.request
+    url = _vx_api() + "/file/bot" + token + "/" + file_path
+    try:
+        with urllib.request.urlopen(url, timeout=90) as r:
+            data = r.read(60 * 1024 * 1024 + 1)
+    except Exception as e:
+        raise RuntimeError(str(e).replace(token, "***")[:200])
+    if len(data) > 60 * 1024 * 1024:
+        raise RuntimeError("الملف أكبر من المتوقع")
+    return data
+
+
+def _vx_creds():
+    token, chat = _backup_bot_creds()
+    if not token or not chat or "ضع_" in token:
+        return None, None
+    return token, str(chat)
+
+
+def _vx_latest(token, chat):
+    r = _vx_tg(token, "getChat", {"chat_id": chat})
+    pm = r.get("pinned_message") or {}
+    doc = pm.get("document") or {}
+    cap = pm.get("caption") or ""
+    if not doc.get("file_id") or "MATARI_VAULT" not in cap:
+        return None
+    m = re.search(r"users=(\d+)", cap)
+    return {"file_id": doc["file_id"], "users": int(m.group(1)) if m else 0}
+
+
+def _vx_tick(force=False):
+    """يرفع نسخة مشفّرة لو تغيّرت الحسابات (كل 10 دقايق كحد أدنى). ما يرمي أخطاء."""
+    try:
+        now = time.time()
+        if not force and now - _VX["last_attempt"] < 600:
+            return "wait"
+        _VX["last_attempt"] = now
+        main = os.path.join(_vault_dir(), "accounts.json")
+        d = _vault_read(main) if os.path.exists(main) else None
+        if not d:
+            _VX["note"] = "ما فيه خزنة محلية سليمة بعد"
+            return "nolocal"
+        n = _vault_n(d)
+        if n == 0:
+            _VX["note"] = "ما فيه مستخدمين: ما انرفع شي (حماية من الكتابة فوق نسخة سليمة)"
+            return "empty"
+        if not force and d["sha256"] == _VX["uploaded_digest"]:
+            return "same"
+        secret = _vx_secret()
+        if not secret:
+            _VX["note"] = "ما فيه مفتاح تشفير: اضبط MATARI_VAULT_KEY ثم أعد تشغيل السيرفر"
+            return "nokey"
+        token, chat = _vx_creds()
+        if not token:
+            _VX["note"] = "BACKUP_BOT_TOKEN / BACKUP_CHAT_ID غير مضبوطين"
+            return "nobot"
+        if _VX["remote_n"] is None:
+            lat = _vx_latest(token, chat)
+            _VX["remote_n"] = lat["users"] if lat else 0
+        if not force and n < _VX["remote_n"]:
+            _VX["note"] = "عدد الحسابات المحلي (%d) أقل من آخر نسخة في تيليجرام (%d): ما رفعت. استخدم زر الرفع الإجباري إذا الحذف مقصود" % (n, _VX["remote_n"])
+            return "hold"
+        with open(main, "rb") as f:
+            raw = f.read()
+        blob = _vx_enc(raw, secret)
+        if len(blob) > 45 * 1024 * 1024:
+            _VX["note"] = "حجم النسخة أكبر من حد تيليجرام"
+            return "big"
+        cap = "MATARI_VAULT users=%d digest=%s" % (n, d["sha256"][:12])
+        res = _vx_tg(token, "sendDocument", {"chat_id": chat, "caption": cap},
+                     "vault_" + time.strftime("%Y%m%d_%H%M%S") + ".mvlt", blob)
+        _VX["uploaded_digest"] = d["sha256"]
+        _VX["uploaded_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _VX["remote_n"] = n
+        try:
+            _vx_tg(token, "pinChatMessage", {"chat_id": chat, "message_id": res["message_id"], "disable_notification": "true"})
+            _VX["note"] = "تم الرفع والتثبيت"
+        except Exception as e:
+            _VX["note"] = "انرفعت النسخة لكن التثبيت فشل (الاسترجاع التلقائي يحتاج التثبيت): " + str(e)[:120]
+        return "ok"
+    except Exception as e:
+        _VX["note"] = "خطأ: " + str(e)[:160]
+        log.warning("[VAULTX] %s", _VX["note"])
+        return "error"
+
+
+def _vx_restore_remote():
+    secret = _vx_secret()
+    if not secret:
+        return {"ok": False, "msg": "ما فيه مفتاح تشفير (MATARI_VAULT_KEY)"}
+    token, chat = _vx_creds()
+    if not token:
+        return {"ok": False, "msg": "BACKUP_BOT_TOKEN / BACKUP_CHAT_ID غير مضبوطين"}
+    lat = _vx_latest(token, chat)
+    if not lat:
+        return {"ok": False, "msg": "ما لقيت نسخة مثبّتة في تيليجرام"}
+    fi = _vx_tg(token, "getFile", {"file_id": lat["file_id"]})
+    plain = _vx_dec(_vx_download(token, fi["file_path"]), secret)
+    if plain is None:
+        return {"ok": False, "msg": "فشل فك التشفير: المفتاح غلط أو الملف تالف"}
+    path = os.path.join(_vault_dir(), "remote_restore.json")
+    try:
+        with open(path, "wb") as f:
+            f.write(plain)
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        if _vault_read(path) is None:
+            return {"ok": False, "msg": "الملف المسترجع تالف (البصمة ما تطابق)"}
+        r = _vault_restore(source=path)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    if r.get("ok"):
+        _VX["restored"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _VX["uploaded_digest"] = ""
+        _VX["remote_n"] = lat["users"]
+    return r
+
+
+def _vx_autorestore():
+    try:
+        r = _vx_restore_remote()
+        log.warning("[VAULTX] استعادة تلقائية من تيليجرام: %s", r)
+    except Exception as e:
+        _VX["note"] = "فشل الاسترجاع التلقائي: " + str(e)[:160]
+        log.warning("[VAULTX] %s", _VX["note"])
+
+
+@app.route("/admin/vault", methods=["GET", "POST"])
+@admin_required
+def admin_vault():
+    if request.method == "POST":
+        if not _chat_origin_ok():
+            return "forbidden", 403
+        act = request.form.get("act", "")
+        if act == "backup":
+            _vx_tick(force=True)
+            flash(_VX["note"] or "تم", "success" if _VX["note"].startswith("تم") else "error")
+        elif act == "restore":
+            try:
+                r = _vx_restore_remote()
+                if r.get("ok"):
+                    flash("تمت الاستعادة: أُضيف " + str(r.get("added")) + " حساب وتخطّى " + str(r.get("skipped")) + " موجود.", "success")
+                else:
+                    flash(r.get("msg", "فشلت الاستعادة"), "error")
+            except Exception as e:
+                flash("خطأ: " + str(e)[:150], "error")
+        return redirect(url_for("admin_vault"))
+    token, chat = _vx_creds()
+    d = None
+    try:
+        p = os.path.join(_vault_dir(), "accounts.json")
+        d = _vault_read(p) if os.path.exists(p) else None
+    except Exception:
+        d = None
+    rows = [
+        ("مفتاح التشفير", "مضبوط" if _vx_secret() else "غير مضبوط (MATARI_VAULT_KEY)"),
+        ("بوت ورفع تيليجرام", "جاهز" if token else "غير مضبوط (BACKUP_BOT_TOKEN / BACKUP_CHAT_ID)"),
+        ("الخزنة المحلية", ("%d حساب، آخر حفظ %s" % (_vault_n(d), d.get("saved_at", ""))) if d else "لا يوجد"),
+        ("آخر رفع لتيليجرام", _VX["uploaded_at"] or "لم يحدث بعد"),
+        ("عدد الحسابات في آخر نسخة", "—" if _VX["remote_n"] is None else str(_VX["remote_n"])),
+        ("آخر استعادة", _VX["restored"] or "—"),
+        ("الحالة", _VX["note"] or "—"),
+    ]
+    trs = "".join("<tr><td style=\"font-weight:700\">" + esc(a) + "</td><td>" + esc(b) + "</td></tr>" for a, b in rows)
+    body = ("<div class=\"container\" style=\"max-width:720px\"><div class=\"section-title\">نسخة الحسابات في تيليجرام</div>"
+            "<a href=\"/admin\" class=\"btn btn-ghost btn-sm\" style=\"margin-bottom:16px\">رجوع</a>"
+            "<div class=\"table-wrap\"><table class=\"table\">" + trs + "</table></div>"
+            "<div style=\"display:flex;gap:10px;flex-wrap:wrap;margin-top:16px\">"
+            "<form method=\"post\"><input type=\"hidden\" name=\"act\" value=\"backup\"><button class=\"btn btn-primary\">رفع نسخة الآن</button></form>"
+            "<form method=\"post\" onsubmit=\"return confirm('تستعيد الحسابات الناقصة من آخر نسخة في تيليجرام؟ ما يكتب فوق حسابات موجودة.')\">"
+            "<input type=\"hidden\" name=\"act\" value=\"restore\"><button class=\"btn btn-ghost\">استعادة من تيليجرام</button></form></div>"
+            "<div style=\"font-size:12px;color:var(--muted);margin-top:14px;line-height:1.8\">النسخة مشفّرة بمفتاحك قبل ما تطلع من السيرفر. احفظ MATARI_VAULT_KEY في مكان آمن: بدونه ما ينفك التشفير.</div></div>")
+    return page("admin_vault", body=body, active="")
 
 
 # ACCOUNT-VAULT-START
@@ -15734,6 +15697,1503 @@ try:
     _tgl_start_poller()
 except Exception:
     log.exception("فشل تشغيل مستقبل بوت الدخول")
+
+# ===== USER-CHAT: دردشة بين المستخدمين (/chat) + زر 🤖 للدعم + إدارتها من /admin/chat =====
+# جداول جديدة فقط (إضافة لا تعديل): chat_messages, chat_blocks, chat_mutes, chat_reports. لحذف الميزة احذف هذه الكتلة.
+_CHAT_READY = {"ok": False}
+_CHAT_FIND = {}
+_CHAT_URL = re.compile(r"(https?://|www\.|t\.me/|wa\.me/|[\w-]+\.(com|net|org|me|io|ly|cc|xyz|app|info|shop|store)\b)", re.I)
+try:
+    _I18N["ar"]["support"] = "دردشة"
+    _I18N["en"]["support"] = "Chat"
+except Exception:
+    pass
+
+
+def _chat_ensure():
+    if _CHAT_READY["ok"]:
+        return
+    db().executescript("""
+CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id INTEGER NOT NULL, to_id INTEGER,
+  text TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), is_read INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, reports INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_chat_room ON chat_messages(to_id, id);
+CREATE TABLE IF NOT EXISTS chat_blocks(user_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL, PRIMARY KEY(user_id, blocked_id));
+CREATE TABLE IF NOT EXISTS chat_mutes(user_id INTEGER PRIMARY KEY, until TEXT NOT NULL, reason TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS chat_rings(user_id INTEGER PRIMARY KEY, ring TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_reports(msg_id INTEGER NOT NULL, reporter_id INTEGER NOT NULL, PRIMARY KEY(msg_id, reporter_id));
+""")
+    db().commit()
+    _CHAT_READY["ok"] = True
+
+
+def _chat_origin_ok():
+    o = request.headers.get("Origin")
+    return (not o) or o.split("://", 1)[-1] == request.host
+
+
+def _chat_on():
+    return get_setting("CHAT_ENABLED", "1") == "1"
+
+
+def _chat_unread(uid):
+    try:
+        _chat_ensure()
+        return db().execute("SELECT COUNT(*) c FROM chat_messages WHERE to_id=? AND is_read=0 AND deleted=0", (uid,)).fetchone()["c"]
+    except Exception:
+        return 0
+
+
+_chat_prev_nav = _bottom_nav
+
+
+def _bottom_nav(u, active=""):
+    html = _chat_prev_nav(u, active)
+    try:
+        if _chat_on():
+            m = re.search(r'<a href="/support"(.*?)</a>', html, re.S)
+            if m:
+                a = m.group(0).replace('href="/support"', 'href="/chat"', 1)
+                a = re.sub(r"<span>[^<]*</span>\s*</a>$", "<span>" + _tr("support") + "</span></a>", a)
+                n = _chat_unread(u["user_id"]) if u else 0
+                if n > 0 and "border-radius:10px" not in a and "border-radius: 10px" not in a:
+                    a = a.replace("<span>" + _tr("support") + "</span></a>",
+                                  '<span style="position:absolute;top:4px;right:25%;background:#ef4444;color:#fff;font-size:10px;font-weight:900;min-width:16px;height:16px;border-radius:10px;display:flex;align-items:center;justify-content:center;padding:0 4px">' + str(n) + "</span><span>" + _tr("support") + "</span></a>")
+                html = html.replace(m.group(0), a, 1)
+    except Exception:
+        log.exception("[CHAT] nav")
+    return html
+
+
+def _chat_send_check(u, text, to_id):
+    if not _chat_on():
+        return "الدردشة متوقفة حالياً."
+    if u["is_banned"]:
+        return "حسابك محظور."
+    if db().execute("SELECT 1 FROM chat_mutes WHERE user_id=? AND until>datetime('now')", (u["user_id"],)).fetchone():
+        return "تم كتمك مؤقتاً من الدردشة."
+    if not (1 <= len(text) <= 500):
+        return "الرسالة من 1 إلى 500 حرف."
+    if db().execute("SELECT 1 FROM chat_messages WHERE sender_id=? AND created_at>datetime('now','-1 seconds')", (u["user_id"],)).fetchone():
+        return "أبطئ قليلاً."
+    if db().execute("SELECT COUNT(*) c FROM chat_messages WHERE sender_id=? AND created_at>datetime('now','-1 minutes')", (u["user_id"],)).fetchone()["c"] >= 12:
+        return "رسائل كثيرة بسرعة، انتظر دقيقة."
+    if not u["is_admin"] and get_setting("CHAT_LINKS", "0") != "1" and _CHAT_URL.search(text):
+        return "الروابط غير مسموحة في الدردشة."
+    if to_id is not None:
+        t = db().execute("SELECT user_id, is_banned FROM users WHERE user_id=?", (to_id,)).fetchone()
+        if not t or t["is_banned"] or to_id == u["user_id"]:
+            return "لا يمكن مراسلة هذا المستخدم."
+        if db().execute("SELECT 1 FROM chat_blocks WHERE (user_id=? AND blocked_id=?) OR (user_id=? AND blocked_id=?)", (to_id, u["user_id"], u["user_id"], to_id)).fetchone():
+            return "لا يمكن مراسلة هذا المستخدم."
+    return None
+
+
+@app.route("/chat/send", methods=["POST"])
+@login_required
+def chat_send():
+    _chat_ensure()
+    if not _chat_origin_ok():
+        return jsonify(ok=False, msg="طلب مرفوض"), 403
+    u = current_user()
+    d = request.get_json(silent=True) or {}
+    text = re.sub(r"[ \t]+", " ", str(d.get("text", ""))).strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    room = str(d.get("room", "pub"))
+    to_id = None
+    if room != "pub":
+        try:
+            to_id = int(room)
+        except Exception:
+            return jsonify(ok=False, msg="غرفة غير صحيحة")
+    err = _chat_send_check(u, text, to_id)
+    if err:
+        return jsonify(ok=False, msg=err)
+    db().execute("INSERT INTO chat_messages(sender_id, to_id, text) VALUES(?,?,?)", (u["user_id"], to_id, text))
+    db().commit()
+    return jsonify(ok=True)
+
+
+@app.route("/chat/poll")
+@login_required
+def chat_poll():
+    _chat_ensure()
+    u = current_user()
+    if not _chat_on():
+        return jsonify(ok=False, msg="الدردشة متوقفة حالياً.")
+    room = request.args.get("room", "pub")
+    try:
+        after = int(request.args.get("after", "0") or 0)
+    except Exception:
+        after = 0
+    sel = "SELECT m.id, m.sender_id, m.text, m.created_at, us.username, us.is_admin, us.avatar FROM chat_messages m JOIN users us ON us.user_id=m.sender_id WHERE m.deleted=0 AND m.id>? "
+    if room == "pub":
+        rows = db().execute(sel + "AND m.to_id IS NULL AND m.sender_id NOT IN (SELECT blocked_id FROM chat_blocks WHERE user_id=?) ORDER BY m.id " + ("ASC" if after else "DESC") + " LIMIT 80", (after, u["user_id"])).fetchall()
+    else:
+        try:
+            pid = int(room)
+        except Exception:
+            return jsonify(ok=False, msg="غرفة غير صحيحة")
+        rows = db().execute(sel + "AND ((m.sender_id=? AND m.to_id=?) OR (m.sender_id=? AND m.to_id=?)) ORDER BY m.id " + ("ASC" if after else "DESC") + " LIMIT 80", (after, u["user_id"], pid, pid, u["user_id"])).fetchall()
+        db().execute("UPDATE chat_messages SET is_read=1 WHERE to_id=? AND sender_id=? AND is_read=0", (u["user_id"], pid))
+        db().commit()
+    rows = list(rows)
+    if not after:
+        rows.reverse()
+    rm = _chat_ring_map([r["sender_id"] for r in rows])
+    return jsonify(ok=True, msgs=[{"rg": _ring_rg_js(rm.get(r["sender_id"], "")), "id": r["id"], "name": r["username"], "uid": r["sender_id"], "av": (r["avatar"] or ""), "adm": bool(r["is_admin"]), "me": r["sender_id"] == u["user_id"], "text": r["text"], "t": r["created_at"]} for r in rows])
+
+
+@app.route("/chat/convos")
+@login_required
+def chat_convos():
+    _chat_ensure()
+    u = current_user()
+    me = u["user_id"]
+    rows = db().execute("""SELECT CASE WHEN sender_id=? THEN to_id ELSE sender_id END AS pid, MAX(id) AS lid,
+        SUM(CASE WHEN to_id=? AND is_read=0 THEN 1 ELSE 0 END) AS unread
+        FROM chat_messages WHERE to_id IS NOT NULL AND deleted=0 AND (sender_id=? OR to_id=?) GROUP BY pid ORDER BY lid DESC LIMIT 30""", (me, me, me, me)).fetchall()
+    out = []
+    for r in rows:
+        us = db().execute("SELECT username, avatar FROM users WHERE user_id=?", (r["pid"],)).fetchone()
+        lm = db().execute("SELECT text FROM chat_messages WHERE id=?", (r["lid"],)).fetchone()
+        if us and lm:
+            out.append({"id": r["pid"], "name": us["username"], "av": (us["avatar"] or ""), "rg": _ring_rg_js(_chat_ring_map([r["pid"]]).get(r["pid"], "")), "last": lm["text"][:60], "unread": r["unread"] or 0})
+    return jsonify(ok=True, convos=out)
+
+
+@app.route("/chat/find")
+@login_required
+def chat_find():
+    _chat_ensure()
+    u = current_user()
+    now = time.time()
+    hist = [t for t in _CHAT_FIND.get(u["user_id"], []) if now - t < 60]
+    if len(hist) >= 20:
+        return jsonify(ok=False, msg="محاولات كثيرة، انتظر دقيقة.")
+    hist.append(now)
+    _CHAT_FIND[u["user_id"]] = hist
+    q = (request.args.get("q") or "").strip()[:60]
+    uid = request.args.get("uid")
+    if uid:
+        try:
+            r = db().execute("SELECT user_id, username FROM users WHERE user_id=? AND is_banned=0", (int(uid),)).fetchone()
+        except Exception:
+            r = None
+    else:
+        r = db().execute("SELECT user_id, username FROM users WHERE (custom_id=? OR lower(username)=lower(?)) AND is_banned=0", (q, q)).fetchone() if q else None
+    if not r or r["user_id"] == u["user_id"]:
+        return jsonify(ok=False, msg="لم أجد مستخدماً بهذا الآيدي أو الاسم.")
+    return jsonify(ok=True, id=r["user_id"], name=r["username"])
+
+
+# CHAT_SEARCH_V16
+_CHAT_SRCH = {}
+
+
+@app.route("/chat/search")
+@login_required
+def chat_search():
+    _chat_ensure()
+    u = current_user()
+    me = u["user_id"]
+    now = time.time()
+    hist = [t for t in _CHAT_SRCH.get(me, []) if now - t < 60]
+    if len(hist) >= 40:
+        return jsonify(ok=False, msg="محاولات كثيرة، انتظر دقيقة.")
+    hist.append(now)
+    _CHAT_SRCH[me] = hist
+    q = (request.args.get("q") or "").strip()[:40]
+    if len(q) < 2:
+        return jsonify(ok=True, users=[])
+    eq = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = db().execute(
+        "SELECT user_id, username, avatar, is_admin FROM users WHERE is_banned=0 AND user_id<>? "
+        "AND (custom_id=? OR username LIKE ? ESCAPE '\\') "
+        "AND NOT EXISTS (SELECT 1 FROM chat_blocks b WHERE (b.user_id=? AND b.blocked_id=users.user_id) OR (b.user_id=users.user_id AND b.blocked_id=?)) "
+        "ORDER BY CASE WHEN lower(username)=lower(?) OR custom_id=? THEN 0 WHEN username LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, username LIMIT 8",
+        (me, q, "%" + eq + "%", me, me, q, q, eq + "%")).fetchall()
+    rmap = _chat_ring_map([r["user_id"] for r in rows]) if rows else {}
+    out = [{"id": r["user_id"], "name": r["username"], "av": (r["avatar"] or ""), "rg": _ring_rg_js(rmap.get(r["user_id"], "")), "adm": bool(r["is_admin"])} for r in rows]
+    return jsonify(ok=True, users=out)
+
+
+@app.route("/chat/del/<int:mid>", methods=["POST"])
+@login_required
+def chat_del(mid):
+    _chat_ensure()
+    if not _chat_origin_ok():
+        return jsonify(ok=False), 403
+    u = current_user()
+    m = db().execute("SELECT sender_id FROM chat_messages WHERE id=?", (mid,)).fetchone()
+    if not m or (m["sender_id"] != u["user_id"] and not u["is_admin"]):
+        return jsonify(ok=False)
+    db().execute("UPDATE chat_messages SET deleted=1 WHERE id=?", (mid,))
+    db().commit()
+    return jsonify(ok=True)
+
+
+@app.route("/chat/report/<int:mid>", methods=["POST"])
+@login_required
+def chat_report(mid):
+    _chat_ensure()
+    if not _chat_origin_ok():
+        return jsonify(ok=False), 403
+    u = current_user()
+    m = db().execute("SELECT sender_id, to_id FROM chat_messages WHERE id=? AND deleted=0", (mid,)).fetchone()
+    if not m or m["sender_id"] == u["user_id"] or (m["to_id"] is not None and m["to_id"] != u["user_id"]):
+        return jsonify(ok=False)
+    db().execute("INSERT OR IGNORE INTO chat_reports(msg_id, reporter_id) VALUES(?,?)", (mid, u["user_id"]))
+    db().execute("UPDATE chat_messages SET reports=(SELECT COUNT(*) FROM chat_reports WHERE msg_id=?) WHERE id=?", (mid, mid))
+    db().commit()
+    return jsonify(ok=True)
+
+
+@app.route("/chat/block/<int:uid>", methods=["POST"])
+@login_required
+def chat_block(uid):
+    _chat_ensure()
+    if not _chat_origin_ok():
+        return jsonify(ok=False), 403
+    u = current_user()
+    if uid == u["user_id"]:
+        return jsonify(ok=False)
+    if db().execute("SELECT 1 FROM chat_blocks WHERE user_id=? AND blocked_id=?", (u["user_id"], uid)).fetchone():
+        db().execute("DELETE FROM chat_blocks WHERE user_id=? AND blocked_id=?", (u["user_id"], uid))
+        blocked = False
+    else:
+        db().execute("INSERT OR IGNORE INTO chat_blocks(user_id, blocked_id) VALUES(?,?)", (u["user_id"], uid))
+        blocked = True
+    db().commit()
+    return jsonify(ok=True, blocked=blocked)
+
+
+_CHAT_RINGS = ("", "gold", "neon", "fire", "ocean", "emerald", "royal", "rainbow", "ice", "dark")
+
+
+def _chat_ring_map(ids):
+    try:
+        ids = list({int(i) for i in ids})
+        if not ids:
+            return {}
+        q = ",".join("?" * len(ids))
+        return {r["user_id"]: r["ring"] for r in db().execute("SELECT user_id, ring FROM chat_rings WHERE user_id IN (%s)" % q, ids)}
+    except Exception:
+        return {}
+
+
+_RING_DEF = {
+    "gold": ("ذهبي", "conic-gradient(#fde68a,#f59e0b,#b45309,#fde68a,#f59e0b,#fde68a)", "#f59e0b", 0),
+    "neon": ("نيون", "conic-gradient(#22d3ee,#6366f1,#a855f7,#22d3ee)", "#6366f1", 1),
+    "fire": ("ناري", "conic-gradient(#ef4444,#f97316,#facc15,#ef4444)", "#f97316", 1),
+    "ocean": ("محيط", "conic-gradient(#06b6d4,#3b82f6,#1e3a8a,#06b6d4)", "#3b82f6", 0),
+    "emerald": ("زمردي", "conic-gradient(#34d399,#059669,#a7f3d0,#34d399)", "#10b981", 0),
+    "royal": ("ملكي", "conic-gradient(#c084fc,#ec4899,#7c3aed,#c084fc)", "#a855f7", 1),
+    "rainbow": ("ألوان", "conic-gradient(#ef4444,#f59e0b,#eab308,#22c55e,#06b6d4,#3b82f6,#d946ef,#ef4444)", "#a855f7", 1),
+    "ice": ("جليدي", "conic-gradient(#e0f2fe,#7dd3fc,#ffffff,#7dd3fc,#e0f2fe)", "#7dd3fc", 0),
+    "dark": ("ظلام", "conic-gradient(#111111,#6b7280,#111111,#9ca3af,#111111)", "#6b7280", 0),
+}
+
+
+def user_ring(uid):
+    try:
+        _chat_ensure()
+        return _chat_ring_map([uid]).get(int(uid), "")
+    except Exception:
+        return ""
+
+
+# RING_FEATURE_V1: إطارات بروفايل مخصصة (SVG/PNG) + صفحة /admin/rings
+_RING_DIR = os.path.join(BASE_DIR, "static", "rings")
+_RING_TBL = {"ok": False}
+_RING_BAD = re.compile(r"<\s*script|<\s*iframe|<\s*foreignObject|<\s*object|<\s*embed|\son[a-z]+\s*=|javascript:", re.I)
+_RING_KEY_RE = re.compile(r"^[a-z0-9_]{2,20}$")
+# RING_GIF_V3
+# RING_JPG_V4
+# RING_LIMIT_V5
+_RING_CONF = "return confirm('حذف هذا الإطار؟')"
+_RING_JS = """<script>function ringPrev(){var t=document.getElementById('rsvg').value.trim();var f=document.getElementById('rfile').files[0];var im=document.getElementById('rprev');if(f){im.src=URL.createObjectURL(f);}else if(t){im.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(t);}else{im.removeAttribute('src');}}</script>"""
+
+
+def _ring_ensure():
+    if _RING_TBL["ok"]:
+        return
+    c = db()
+    c.execute("CREATE TABLE IF NOT EXISTS custom_rings(key TEXT PRIMARY KEY, name TEXT NOT NULL, svg_code TEXT DEFAULT '', img_file TEXT DEFAULT '', enabled INTEGER DEFAULT 1, created_at TEXT DEFAULT (datetime('now')))")
+    cols = [r["name"] for r in c.execute("PRAGMA table_info(custom_rings)")]
+    for col in ("svg_code", "img_file"):
+        if col not in cols:
+            c.execute("ALTER TABLE custom_rings ADD COLUMN " + col + " TEXT DEFAULT ''")
+    c.commit()
+    _RING_TBL["ok"] = True
+
+
+def _ring_custom_all():
+    try:
+        if "_ring_cache" in g:
+            return g._ring_cache
+    except Exception:
+        pass
+    out = {}
+    try:
+        _ring_ensure()
+        for r in db().execute("SELECT key, name, svg_code, img_file, enabled FROM custom_rings ORDER BY rowid"):
+            out[r["key"]] = {"name": r["name"], "svg": r["svg_code"] or "", "img": r["img_file"] or "", "enabled": bool(r["enabled"])}
+    except Exception:
+        out = {}
+    try:
+        g._ring_cache = out
+    except Exception:
+        pass
+    return out
+
+
+def _ring_off():
+    try:
+        if "_ring_off_cache" in g:
+            return g._ring_off_cache
+    except Exception:
+        pass
+    try:
+        off = set(x for x in (get_setting("RING_OFF", "") or "").split(",") if x)
+    except Exception:
+        off = set()
+    try:
+        g._ring_off_cache = off
+    except Exception:
+        pass
+    return off
+
+
+def _ring_all_defs(include_off=False):
+    off = _ring_off()
+    d = {}
+    for k, v in _RING_DEF.items():
+        if include_off or k not in off:
+            d[k] = (v[0], v[1], v[2], v[3], "", "")
+    for k, c in _ring_custom_all().items():
+        if include_off or c["enabled"]:
+            d[k] = (c["name"], "", "#a855f7", 0, c["svg"], c["img"])
+    return d
+
+
+def _ring_pick_keys():
+    return list(_ring_all_defs().keys())
+
+
+def _ring_custom_src(c):
+    if c["img"]:
+        return "/static/rings/" + esc(c["img"])
+    if c["svg"]:
+        import base64
+        return "data:image/svg+xml;base64," + base64.b64encode(c["svg"].encode("utf-8")).decode("ascii")
+    return ""
+
+
+def _ring_custom_html(avatar, username, size, c, margin=""):
+    src = _ring_custom_src(c)
+    if not src:
+        return ""
+    w = max(2, round(size * 0.1))
+    T = size + w * 2 + 4
+    if avatar:
+        inner = '<img src="/static/avatars/' + esc(avatar) + '" alt="" style="width:100%;height:100%;object-fit:cover;display:block">'
+    else:
+        inner = esc((username or "?")[:1].upper())
+    return ('<div style="position:relative;flex-shrink:0;width:' + str(T) + 'px;height:' + str(T) + 'px;display:flex;align-items:center;justify-content:center;' + margin + '">'
+            '<div style="position:relative;width:' + str(size) + 'px;height:' + str(size) + 'px;border-radius:50%;overflow:hidden;background:var(--bg2);'
+            'display:flex;align-items:center;justify-content:center;color:#fff;font-weight:900;font-size:' + str(int(size * 0.4)) + 'px">' + inner + '</div>'
+            '<img src="' + src + '" alt="" style="position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;object-fit:contain"></div>')
+
+
+def _ring_clean_svg(s):
+    s = (s or "").strip()
+    if not s:
+        return ""
+    if len(s) > 60000:
+        raise ValueError("كود SVG كبير جداً (الحد 60 ألف حرف).")
+    if "<svg" not in s.lower():
+        raise ValueError("الكود لازم يحتوي وسم svg.")
+    if _RING_BAD.search(s):
+        raise ValueError("الكود فيه عناصر غير مسموحة (script أو on... أو javascript:).")
+    if "xmlns=" not in s[:600]:
+        s = re.sub(r"<svg\b", '<svg xmlns="http://www.w3.org/2000/svg"', s, count=1, flags=re.I)
+    return s
+
+
+def _ring_admin_action(act):
+    c = db()
+    key = (request.form.get("key") or "").strip().lower()
+    if act == "add":
+        name = (request.form.get("name") or "").strip()[:30]
+        if not name:
+            raise ValueError("اكتب اسم الإطار.")
+        if not _RING_KEY_RE.match(key):
+            raise ValueError("المفتاح: حروف إنجليزية صغيرة وأرقام و _ فقط (من 2 إلى 20).")
+        if key in _RING_DEF or key in _CHAT_RINGS:
+            raise ValueError("المفتاح محجوز لإطار افتراضي.")
+        if c.execute("SELECT 1 FROM custom_rings WHERE key=?", (key,)).fetchone():
+            raise ValueError("المفتاح مستخدم من قبل.")
+        svg = ""
+        img = ""
+        f = request.files.get("file")
+        if f and f.filename:
+            raw = f.read(2097153)
+            if len(raw) > 2097152:
+                raise ValueError("الملف أكبر من 2 ميغابايت.")
+            if raw[:8] == b"\x89PNG\r\n\x1a\n":
+                ext = "png"
+            elif raw[:6] in (b"GIF87a", b"GIF89a"):
+                ext = "gif"
+            elif raw[:3] == b"\xff\xd8\xff":
+                ext = "jpg"
+            else:
+                try:
+                    txt = raw.decode("utf-8-sig")
+                except Exception:
+                    raise ValueError("الملف لازم يكون PNG أو GIF أو JPEG أو SVG.")
+                svg = _ring_clean_svg(txt)
+                if not svg:
+                    raise ValueError("ملف SVG فارغ.")
+                ext = "svg"
+                raw = svg.encode("utf-8")
+            os.makedirs(_RING_DIR, exist_ok=True)
+            img = key + "_" + secrets.token_hex(4) + "." + ext
+            with open(os.path.join(_RING_DIR, img), "wb") as fh:
+                fh.write(raw)
+        else:
+            svg = _ring_clean_svg(request.form.get("svg"))
+        if not svg and not img:
+            raise ValueError("ارفع صورة أو الصق كود SVG.")
+        c.execute("INSERT INTO custom_rings(key, name, svg_code, img_file, enabled) VALUES(?,?,?,?,1)", (key, name, svg, img))
+        c.commit()
+        try:
+            audit("ring_add", key)
+        except Exception:
+            pass
+        return "تم حفظ الإطار: " + esc(name)
+    if act == "delete":
+        r = c.execute("SELECT img_file FROM custom_rings WHERE key=?", (key,)).fetchone()
+        if not r:
+            raise ValueError("الإطار غير موجود.")
+        c.execute("DELETE FROM custom_rings WHERE key=?", (key,))
+        try:
+            c.execute("DELETE FROM chat_rings WHERE ring=?", (key,))
+        except Exception:
+            pass
+        c.commit()
+        fn = r["img_file"] or ""
+        if fn and re.match(r"^[a-z0-9_]+\.(png|svg|gif|jpg)$", fn):
+            try:
+                os.remove(os.path.join(_RING_DIR, fn))
+            except OSError:
+                pass
+        try:
+            audit("ring_delete", key)
+        except Exception:
+            pass
+        return "تم حذف الإطار."
+    if act == "toggle":
+        if key in _RING_DEF:
+            off = set(_ring_off())
+            if key in off:
+                off.discard(key)
+                msg = "تم تفعيل الإطار."
+            else:
+                off.add(key)
+                msg = "تم تعطيل الإطار."
+            set_setting("RING_OFF", ",".join(sorted(off)))
+            return msg
+        r = c.execute("SELECT enabled FROM custom_rings WHERE key=?", (key,)).fetchone()
+        if not r:
+            raise ValueError("الإطار غير موجود.")
+        nv = 0 if r["enabled"] else 1
+        c.execute("UPDATE custom_rings SET enabled=? WHERE key=?", (nv, key))
+        c.commit()
+        return "تم تفعيل الإطار." if nv else "تم تعطيل الإطار."
+    if act in ("card_save", "card_reset"):
+        return _ring_card_action(act)
+    raise ValueError("إجراء غير معروف.")
+
+
+# RING_CARD_V7: تخصيص صندوق البروفايل (صورة/إطار/مناسبات) من /admin/rings
+# RING_LAYER_V9
+# RING_INSET_V10
+# RING_SHAPE_V11_OFF
+# RING_WRAP_V12
+# RING_WRAP_V13
+_RING_CARD_KEY = "CARD_DECOR"
+_RING_CARD_MAX = 2097152
+_RING_CARD_FILE_RE = r"^card_[a-z0-9_]+\.(png|svg|gif|jpg)$"
+_RING_CARD_JS = """<script>
+function cpSrc(){var f=document.getElementById('cfile').files[0];var t=document.getElementById('csvg').value.trim();if(f){return URL.createObjectURL(f);}if(t){return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(t);}return document.getElementById('cpCur').value;}
+function cardPrev(){
+var src=cpSrc();var mode=document.getElementById('cmode').value;var h=document.getElementById('ch').value;var fit=document.getElementById('cfit').value;var op=document.getElementById('cop').value;
+document.getElementById('chv').textContent=h;document.getElementById('copv').textContent=op;
+document.getElementById('cpBan').style.height=h+'px';
+var is_=document.getElementById('cis').value;var it_=document.getElementById('cit').value;var ib_=document.getElementById('cib').value;
+document.getElementById('cis_v').textContent=is_;document.getElementById('cit_v').textContent=it_;document.getElementById('cib_v').textContent=ib_;
+var pc=document.getElementById('cpCard');var fm=(mode==='frame');pc.style.overflow=(mode==='wrap')?'visible':'hidden';
+var wr_=(mode==='wrap');document.getElementById('cpCover').style.display=wr_?'block':'none';pc.style.background=wr_?'none':'';pc.style.isolation=wr_?'isolate':'';document.getElementById('cpFrame').style.zIndex=wr_?'-1':'0';
+pc.style.padding=fm?(it_+'px '+is_+'% '+ib_+'px'):'0';
+document.getElementById('cpBan').style.borderRadius=(fm&&(is_>0||it_>0||ib_>0))?'14px':'0';
+var bg=document.getElementById('cbg').value;var c1=document.getElementById('cc1').value;var c2=document.getElementById('cc2').value;var ban=document.getElementById('cpBan');
+if(bg==='color'){ban.style.background='linear-gradient(120deg,'+c1+','+c2+')';}else if(bg==='none'){ban.style.background='none';}else{ban.style.background='linear-gradient(120deg, rgba(99,102,241,0.55), rgba(168,85,247,0.45) 55%, rgba(6,182,212,0.4))';}
+var bi=document.getElementById('cpBanImg');var fr=document.getElementById('cpFrame');var info=document.getElementById('cpInfo');
+bi.style.display='none';fr.style.display='none';info.textContent='';
+if(!src){info.textContent='لا توجد صورة: التصميم الافتراضي';return;}
+var el=(mode==='frame'||mode==='wrap')?fr:bi;el.src=src;el.style.display='block';el.style.objectFit=fit;el.style.opacity=(op/100);
+fr.style.left='0';fr.style.top='0';fr.style.width='100%';fr.style.height='100%';
+if(mode==='wrap'){var wl=parseFloat(document.getElementById('cwl').value)/100;var wr=parseFloat(document.getElementById('cwr').value)/100;var wt=parseFloat(document.getElementById('cwt').value)/100;var wb=parseFloat(document.getElementById('cwb').value)/100;var kw=1-wl-wr;var kh=1-wt-wb;
+if(kw>0.2&&kh>0.2){fr.style.left=(-wl/kw*100)+'%';fr.style.top=(-wt/kh*100)+'%';fr.style.width=(100/kw)+'%';fr.style.height=(100/kh)+'%';fr.style.objectFit='fill';}}
+
+var f=document.getElementById('cfile').files[0];var im=new Image();
+im.onload=function(){var r=im.naturalWidth/im.naturalHeight;var m='الأبعاد: '+im.naturalWidth+'x'+im.naturalHeight;if(f){m+=' | الحجم: '+Math.round(f.size/1024)+' KB';if(f.size>2097152){m+=' | أكبر من 2 ميغا، لن يُحفظ';}}
+if(mode==='banner'&&r<1.6){m+=' | الصورة شبه مربعة: جرّب وضع إطار أو ملاءمة احتواء';}
+if(mode==='frame'&&r>3){m+=' | الصورة عريضة جداً لوضع إطار';}
+info.textContent=m;};
+im.onerror=function(){info.textContent='تعذر قراءة الصورة';};
+im.src=src;}
+function cardAuto(){
+var src=cpSrc();var info=document.getElementById('cpInfo');
+if(!src){info.textContent='ارفع صورة أولاً';return;}
+var im=new Image();
+im.onload=function(){
+try{
+var W=240;var H=Math.round(240*im.naturalHeight/im.naturalWidth);if(H<40){H=40;}if(H>600){H=600;}
+var cv=document.createElement('canvas');cv.width=W;cv.height=H;var cx=cv.getContext('2d');cx.drawImage(im,0,0,W,H);
+var d=cx.getImageData(0,0,W,H).data;var minA=255;var i;
+for(i=3;i<d.length;i+=4){if(d[i]<minA){minA=d[i];}}
+if(minA>200){info.textContent='الصورة غير شفافة، الضبط التلقائي غير ممكن';return;}
+var isop=function(x,y){return d[(y*W+x)*4+3]>40;};
+var x1=Math.round(W*0.25);var x2=Math.round(W*0.75);var y1=Math.round(H*0.25);var y2=Math.round(H*0.75);
+var x;var y;
+var med=function(a){a.sort(function(p,q){return p-q;});return a.length?a[Math.floor(a.length/2)]:0;};
+var thick=function(get,len){for(var p=0;p<len;p++){var ok=true;for(var k=0;k<10&&p+k<len;k++){if(get(p+k)){ok=false;break;}}if(ok){return p;}}return len;};
+var ta=[];var ba=[];var la=[];var ra=[];var hh=Math.floor(H/2);var hw=Math.floor(W/2);
+for(x=Math.round(W*0.15);x<Math.round(W*0.85);x+=2){ta.push(thick(function(i){return isop(x,i);},hh));ba.push(thick(function(i){return isop(x,H-1-i);},hh));}
+for(y=Math.round(H*0.15);y<Math.round(H*0.85);y+=2){la.push(thick(function(i){return isop(i,y);},hw));ra.push(thick(function(i){return isop(W-1-i,y);},hw));}
+var tp=med(ta);var bt=med(ba);var lf=med(la);var rt=med(ra);
+var vs=Math.min(30,Math.round(Math.max(lf,rt)/W*100)+2);
+var vt=Math.min(120,Math.round(tp/H*284)+4);
+var vb=Math.min(120,Math.round(bt/H*284)+4);
+document.getElementById('cmode').value='wrap';document.getElementById('cfit').value='fill';
+document.getElementById('cwl').value=Math.max(0,Math.min(45,lf/W*100-0.5)).toFixed(1);document.getElementById('cwr').value=Math.max(0,Math.min(45,rt/W*100-0.5)).toFixed(1);
+document.getElementById('cwt').value=Math.max(0,Math.min(45,tp/H*100-0.5)).toFixed(1);document.getElementById('cwb').value=Math.max(0,Math.min(45,bt/H*100-0.5)).toFixed(1);
+document.getElementById('cis').value=vs;document.getElementById('cit').value=vt;document.getElementById('cib').value=vb;
+cardPrev();
+setTimeout(function(){info.textContent='ضبط تلقائي: الإطار يغلّف الصندوق من كل الجوانب ويخرج عنه (قياس الإطار: جوانب '+vs+'% | أعلى '+vt+' | أسفل '+vb+')';},400);
+}catch(e){info.textContent='تعذر تحليل الصورة';}};
+im.onerror=function(){info.textContent='تعذر قراءة الصورة';};
+im.src=src;}
+cardPrev();
+</script>"""
+
+
+def _ring_card_cfg():
+    import json as _rj
+    try:
+        raw = get_setting(_RING_CARD_KEY, "") or ""
+        d = _rj.loads(raw) if raw else {}
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+
+    def _i(v, lo, hi, df):
+        try:
+            return max(lo, min(hi, int(v)))
+        except Exception:
+            return df
+    img = d.get("img")
+    if not (isinstance(img, str) and re.match(_RING_CARD_FILE_RE, img)):
+        img = ""
+    _bg = d.get("bg") if d.get("bg") in ("default", "color", "none") else "default"
+    _c1 = d.get("c1") if isinstance(d.get("c1"), str) and re.match(r"^#[0-9a-fA-F]{6}$", d.get("c1")) else "#6366f1"
+    _c2 = d.get("c2") if isinstance(d.get("c2"), str) and re.match(r"^#[0-9a-fA-F]{6}$", d.get("c2")) else "#a855f7"
+    fd = d.get("from") if isinstance(d.get("from"), str) else ""
+    td = d.get("to") if isinstance(d.get("to"), str) else ""
+    return {"on": 1 if d.get("on", 1) else 0,
+            "mode": d.get("mode") if d.get("mode") in ("banner", "frame", "wrap") else "banner",
+            "img": img, "h": _i(d.get("h"), 60, 220, 84), "op": _i(d.get("op"), 10, 100, 100),
+            "fit": d.get("fit") if d.get("fit") in ("cover", "contain", "fill") else "cover",
+            "from": fd, "to": td, "bg": _bg, "c1": _c1, "c2": _c2, "set": bool(d),
+            "is": _i(d.get("is"), 0, 30, 0), "it": _i(d.get("it"), 0, 120, 0), "ib": _i(d.get("ib"), 0, 120, 0),
+            "wl": _ring_fl(d.get("wl")), "wr": _ring_fl(d.get("wr")), "wt": _ring_fl(d.get("wt")), "wb": _ring_fl(d.get("wb"))}
+
+
+def _ring_card_active(cfg):
+    import datetime as _dtm
+    if not cfg or not cfg["on"] or not cfg["img"]:
+        return False
+    t = _dtm.datetime.now().strftime("%Y-%m-%d")
+    if cfg["from"] and t < cfg["from"]:
+        return False
+    if cfg["to"] and t > cfg["to"]:
+        return False
+    return True
+
+
+def _ring_card_parts():
+    bh = "height:84px;"
+    bimg = ""
+    frame = ""
+    try:
+        cfg = _ring_card_cfg()
+        if _ring_card_active(cfg):
+            src = "/static/rings/" + esc(cfg["img"])
+            st = "position:absolute;top:0;left:0;width:100%;height:100%;object-fit:" + cfg["fit"] + ";opacity:" + str(cfg["op"] / 100.0) + ";"
+            if cfg["mode"] == "wrap":
+                pass
+            elif cfg["mode"] == "frame":
+                frame = '<img src="' + src + '" alt="" style="' + st + 'pointer-events:none;z-index:0">'
+            else:
+                bh = "height:" + str(cfg["h"]) + "px;"
+                bimg = '<img src="' + src + '" alt="" style="' + st + 'z-index:1">'
+    except Exception:
+        pass
+    return bh, bimg, frame
+
+
+# RING_CARD_BG_V8: خلفية الشريط (البنفسجي الافتراضي / لون مخصص / بدون)
+def _ring_card_parts2():
+    bh, bimg, frame = _ring_card_parts()
+    bgc = "background:linear-gradient(120deg, rgba(99,102,241,0.55), rgba(168,85,247,0.45) 55%, rgba(6,182,212,0.4));"
+    circ = ('<div style="position:absolute; top:-30px; right:-20px; width:110px; height:110px; border-radius:50%; background:rgba(255,255,255,0.12);"></div>'
+            '<div style="position:absolute; bottom:-45px; left:-25px; width:120px; height:120px; border-radius:50%; background:rgba(255,255,255,0.08);"></div>'
+            '<div style="position:absolute; top:16px; left:38%; width:8px; height:8px; border-radius:50%; background:rgba(255,255,255,0.35);"></div>'
+            '<div style="position:absolute; top:44px; right:30%; width:5px; height:5px; border-radius:50%; background:rgba(255,255,255,0.3);"></div>')
+    try:
+        cfg = _ring_card_cfg()
+        if cfg["set"]:
+            if cfg["mode"] == "banner":
+                bh = "height:" + str(cfg["h"]) + "px;"
+            if cfg["bg"] == "color":
+                bgc = "background:linear-gradient(120deg," + cfg["c1"] + "," + cfg["c2"] + ");"
+            elif cfg["bg"] == "none":
+                bgc = "background:none;"
+                circ = ""
+    except Exception:
+        pass
+    return bh, bimg, frame, bgc, circ
+
+
+# RING_INSET_V10: هوامش المحتوى داخل الإطار
+def _ring_card_pad():
+    try:
+        cfg = _ring_card_cfg()
+        if cfg["set"] and cfg["mode"] == "frame" and _ring_card_active(cfg) and (cfg["is"] or cfg["it"] or cfg["ib"]):
+            return "padding:" + str(cfg["it"]) + "px " + str(cfg["is"]) + "% " + str(cfg["ib"]) + "px;"
+    except Exception:
+        pass
+    return ""
+
+
+# RING_WRAP_V12: إطار محيط ذكي (يغلّف الصندوق ويخرج عنه)
+def _ring_fl(v):
+    try:
+        return max(0.0, min(45.0, round(float(v), 1)))
+    except Exception:
+        return 0.0
+
+
+def _ring_card_wrap():
+    try:
+        cfg = _ring_card_cfg()
+        if cfg["set"] and cfg["mode"] == "wrap" and _ring_card_active(cfg):
+            l = cfg["wl"] / 100.0
+            r = cfg["wr"] / 100.0
+            t = cfg["wt"] / 100.0
+            b = cfg["wb"] / 100.0
+            if l + r < 0.8 and t + b < 0.8:
+                kw = 1.0 - l - r
+                kh = 1.0 - t - b
+                a = l / kw
+                c2 = r / kw
+                ta = t / kh
+                ba = b / kh
+                sm = (a + c2) / (1.0 + a + c2)
+                m_l = a * (1.0 - sm) * 100.0
+                m_r = c2 * (1.0 - sm) * 100.0
+                mt = int(round(ta * 284))
+                mb = int(round(ba * 284))
+                src = "/static/rings/" + esc(cfg["img"])
+                img = ('<img src="' + src + '" alt="" style="position:absolute;left:' + str(round(-a * 100.0, 2)) + '%;top:' + str(round(-ta * 100.0, 2)) +
+                       '%;width:' + str(round(100.0 / kw, 2)) + '%;height:' + str(round(100.0 / kh, 2)) + '%;object-fit:fill;opacity:' + str(cfg["op"] / 100.0) +
+                       ';pointer-events:none;z-index:-1">')
+                css = ("overflow:visible;isolation:isolate;background:none;border-radius:10px;margin:" + str(mt) + "px max(0px,calc(" + str(round(m_r, 2)) + "% - 14px)) " + str(mb + 20) + "px max(0px,calc(" + str(round(m_l, 2)) + "% - 14px));")
+                cover = '<div style="position:absolute;top:0;left:0;right:0;bottom:0;border-radius:10px;background:linear-gradient(160deg, var(--card) 0%, var(--card2) 100%);z-index:0"></div>'
+                return cover + img, css
+    except Exception:
+        pass
+    return "", ""
+
+
+def _ring_card_action(act):
+    import json as _rj
+    import datetime as _dtm
+    old = _ring_card_cfg()
+
+    def _rm(fn):
+        if fn and re.match(_RING_CARD_FILE_RE, fn):
+            try:
+                os.remove(os.path.join(_RING_DIR, fn))
+            except OSError:
+                pass
+
+    if act == "card_reset":
+        _rm(old["img"])
+        set_setting(_RING_CARD_KEY, "")
+        return "تم إرجاع صندوق البروفايل للتصميم الافتراضي."
+    raw = None
+    ext = ""
+    f = request.files.get("file")
+    if f and f.filename:
+        raw = f.read(_RING_CARD_MAX + 1)
+        if len(raw) > _RING_CARD_MAX:
+            raise ValueError("الملف أكبر من 2 ميغابايت.")
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            ext = "png"
+        elif raw[:6] in (b"GIF87a", b"GIF89a"):
+            ext = "gif"
+        elif raw[:3] == b"\xff\xd8\xff":
+            ext = "jpg"
+        else:
+            try:
+                txt = raw.decode("utf-8-sig")
+            except Exception:
+                raise ValueError("الملف لازم يكون PNG أو GIF أو JPEG أو SVG.")
+            svg = _ring_clean_svg(txt)
+            if not svg:
+                raise ValueError("ملف SVG فارغ.")
+            raw = svg.encode("utf-8")
+            ext = "svg"
+    elif (request.form.get("svg") or "").strip():
+        raw = _ring_clean_svg(request.form.get("svg")).encode("utf-8")
+        ext = "svg"
+    img = old["img"]
+    if raw is not None:
+        os.makedirs(_RING_DIR, exist_ok=True)
+        newf = "card_" + secrets.token_hex(4) + "." + ext
+        with open(os.path.join(_RING_DIR, newf), "wb") as fh:
+            fh.write(raw)
+        _rm(old["img"])
+        img = newf
+
+    def _num(k, lo, hi, df):
+        try:
+            return max(lo, min(hi, int(request.form.get(k, df))))
+        except Exception:
+            return df
+
+    def _dv(k):
+        v = (request.form.get(k) or "").strip()
+        try:
+            _dtm.datetime.strptime(v, "%Y-%m-%d")
+            return v
+        except Exception:
+            return ""
+    mode = request.form.get("mode", "banner")
+    fit = request.form.get("fit", "cover")
+    cfg = {"on": 1 if request.form.get("on") == "1" else 0,
+           "mode": mode if mode in ("banner", "frame", "wrap") else "banner",
+           "img": img, "h": _num("h", 60, 220, 84), "op": _num("op", 10, 100, 100),
+           "fit": fit if fit in ("cover", "contain", "fill") else "cover",
+           "from": _dv("d_from"), "to": _dv("d_to"),
+           "bg": (request.form.get("bg") if request.form.get("bg") in ("default", "color", "none") else "default"),
+           "c1": (request.form.get("c1") if re.match(r"^#[0-9a-fA-F]{6}$", request.form.get("c1") or "") else "#6366f1"),
+           "c2": (request.form.get("c2") if re.match(r"^#[0-9a-fA-F]{6}$", request.form.get("c2") or "") else "#a855f7"),
+           "is": _num("ins_s", 0, 30, 0), "it": _num("ins_t", 0, 120, 0), "ib": _num("ins_b", 0, 120, 0),
+           "wl": _ring_fl(request.form.get("w_l")), "wr": _ring_fl(request.form.get("w_r")),
+           "wt": _ring_fl(request.form.get("w_t")), "wb": _ring_fl(request.form.get("w_b"))}
+    if cfg["from"] and cfg["to"] and cfg["from"] > cfg["to"]:
+        raise ValueError("تاريخ البداية بعد تاريخ النهاية.")
+    set_setting(_RING_CARD_KEY, _rj.dumps(cfg, ensure_ascii=False))
+    try:
+        audit("card_decor_save", cfg["mode"])
+    except Exception:
+        pass
+    return "تم حفظ تصميم صندوق البروفايل."
+
+
+def _ring_card_form():
+    cfg = _ring_card_cfg()
+    inp = "width:100%;background:var(--bg2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px;font-family:inherit;box-sizing:border-box"
+    lb = '<label style="display:block;font-size:12px;color:var(--muted);margin:8px 0 4px">'
+    if not cfg["img"]:
+        stt = "افتراضي (ما فيه صورة مخصصة)"
+    elif not cfg["on"]:
+        stt = "معطّل"
+    elif _ring_card_active(cfg):
+        stt = "نشط الآن"
+    else:
+        stt = "خارج فترة المناسبة (مخزّن وما يظهر الحين)"
+    cur = ("/static/rings/" + esc(cfg["img"])) if cfg["img"] else ""
+
+    def sel(v, c):
+        return " selected" if v == c else ""
+    prev = ('<div style="padding:34px 44px 8px"><div id="cpCard" style="position:relative;overflow:hidden;border-radius:22px;border:1px solid var(--border);background:var(--card);max-width:340px;min-height:284px;box-sizing:border-box;margin:0 auto 6px;text-align:center">'
+            '<div id="cpCover" style="display:none;position:absolute;top:0;left:0;right:0;bottom:0;border-radius:10px;background:linear-gradient(160deg, var(--card) 0%, var(--card2) 100%);z-index:0"></div><div id="cpBan" style="position:relative;z-index:2;overflow:hidden;height:' + str(cfg["h"]) + 'px;background:linear-gradient(120deg, rgba(99,102,241,0.55), rgba(168,85,247,0.45) 55%, rgba(6,182,212,0.4))">'
+            '<img id="cpBanImg" alt="" style="display:none;position:absolute;top:0;left:0;width:100%;height:100%;z-index:1"></div>'
+            '<img id="cpFrame" alt="" style="display:none;position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:0">'
+            '<div style="padding:0 16px 14px"><div style="margin-top:-36px;position:relative;z-index:2;width:72px;height:72px;border-radius:50%;margin-left:auto;margin-right:auto;background:var(--bg2);border:3px solid var(--primary2);display:flex;align-items:center;justify-content:center;font-size:30px;font-weight:900;color:var(--primary2)">A</div>'
+            '<div style="font-size:20px;font-weight:900;margin-top:8px;position:relative;z-index:1">admin</div></div></div>'
+            '</div><div id="cpInfo" style="font-size:11px;color:var(--muted);text-align:center;min-height:16px;margin-bottom:8px"></div>'
+            '<input type="hidden" id="cpCur" value="' + cur + '">')
+    form = ('<form method="POST" enctype="multipart/form-data"><input type="hidden" name="action" value="card_save">'
+            + lb + 'الوضع</label><select id="cmode" name="mode" onchange="cardPrev()" style="' + inp + '">'
+            '<option value="banner"' + sel(cfg["mode"], "banner") + '>شريط علوي (مكان الشريط الملوّن)</option>'
+            '<option value="frame"' + sel(cfg["mode"], "frame") + '>إطار فوق الصندوق كله</option>'
+            '<option value="wrap"' + sel(cfg["mode"], "wrap") + '>إطار محيط ذكي (يغلّف الصندوق ويخرج عنه)</option></select>'
+            + lb + 'ارتفاع الشريط: <span id="chv">' + str(cfg["h"]) + '</span> px (لوضع الشريط)</label>'
+            '<input id="ch" type="range" name="h" min="60" max="220" value="' + str(cfg["h"]) + '" oninput="cardPrev()" style="width:100%">'
+            + lb + 'ملاءمة الصورة</label><select id="cfit" name="fit" onchange="cardPrev()" style="' + inp + '">'
+            '<option value="cover"' + sel(cfg["fit"], "cover") + '>تغطية (قص الزوائد)</option>'
+            '<option value="contain"' + sel(cfg["fit"], "contain") + '>احتواء (الصورة كاملة)</option>'
+            '<option value="fill"' + sel(cfg["fit"], "fill") + '>تمديد لملء المساحة</option></select>'
+            + '<div style="font-size:12px;color:var(--muted);margin:10px 0 2px">حواف الصندوق داخل الإطار (كل ما زاد الرقم صغر الصندوق من هالجهة)</div><div style="font-size:11px;color:var(--muted)">يسار</div><input id="cwl" type="range" name="w_l" min="0" max="45" step="0.5" value="' + str(cfg["wl"]) + '" oninput="cardPrev()" style="width:100%">'
+            '<div style="font-size:11px;color:var(--muted)">يمين</div><input id="cwr" type="range" name="w_r" min="0" max="45" step="0.5" value="' + str(cfg["wr"]) + '" oninput="cardPrev()" style="width:100%">'
+            '<div style="font-size:11px;color:var(--muted)">أعلى</div><input id="cwt" type="range" name="w_t" min="0" max="45" step="0.5" value="' + str(cfg["wt"]) + '" oninput="cardPrev()" style="width:100%">'
+            '<div style="font-size:11px;color:var(--muted)">أسفل</div><input id="cwb" type="range" name="w_b" min="0" max="45" step="0.5" value="' + str(cfg["wb"]) + '" oninput="cardPrev()" style="width:100%">'
+            + lb + 'هوامش المحتوى داخل الإطار (وضع إطار): جوانب <span id="cis_v">' + str(cfg["is"]) + '</span>% | أعلى <span id="cit_v">' + str(cfg["it"]) + '</span>px | أسفل <span id="cib_v">' + str(cfg["ib"]) + '</span>px</label>'
+            '<input id="cis" type="range" name="ins_s" min="0" max="30" value="' + str(cfg["is"]) + '" oninput="cardPrev()" style="width:100%">'
+            '<input id="cit" type="range" name="ins_t" min="0" max="120" value="' + str(cfg["it"]) + '" oninput="cardPrev()" style="width:100%">'
+            '<input id="cib" type="range" name="ins_b" min="0" max="120" value="' + str(cfg["ib"]) + '" oninput="cardPrev()" style="width:100%">'
+            '<button type="button" class="btn btn-ghost btn-sm" onclick="cardAuto()" style="width:100%;margin:6px 0">ضبط تلقائي حسب الصورة</button>'
+            + lb + 'خلفية الشريط (البنفسجي القديم)</label><select id="cbg" name="bg" onchange="cardPrev()" style="' + inp + '">'
+            '<option value="default"' + sel(cfg["bg"], "default") + '>البنفسجي الافتراضي</option>'
+            '<option value="color"' + sel(cfg["bg"], "color") + '>لونان من اختياري</option>'
+            '<option value="none"' + sel(cfg["bg"], "none") + '>بدون (إخفاء الشريط الملوّن)</option></select>'
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px">'
+            '<input id="cc1" type="color" name="c1" value="' + cfg["c1"] + '" oninput="cardPrev()" style="width:100%;height:40px;padding:2px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;cursor:pointer">'
+            '<input id="cc2" type="color" name="c2" value="' + cfg["c2"] + '" oninput="cardPrev()" style="width:100%;height:40px;padding:2px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;cursor:pointer"></div>'
+            + lb + 'الشفافية: <span id="copv">' + str(cfg["op"]) + '</span>%</label>'
+            '<input id="cop" type="range" name="op" min="10" max="100" value="' + str(cfg["op"]) + '" oninput="cardPrev()" style="width:100%">'
+            + lb + 'مناسبة مؤقتة (اختياري): من تاريخ / إلى تاريخ</label>'
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'
+            '<input type="date" name="d_from" value="' + esc(cfg["from"]) + '" style="' + inp + '">'
+            '<input type="date" name="d_to" value="' + esc(cfg["to"]) + '" style="' + inp + '"></div>'
+            + lb + 'رفع صورة (PNG أو GIF أو JPEG أو SVG، حتى 2 ميغا)</label>'
+            '<input id="cfile" type="file" name="file" accept=".png,.gif,.jpg,.jpeg,.svg,image/png,image/gif,image/jpeg,image/svg+xml" onchange="cardPrev();cardAuto()" style="' + inp + '">'
+            + lb + 'أو الصق كود SVG</label>'
+            '<textarea id="csvg" name="svg" rows="4" dir="ltr" oninput="cardPrev()" placeholder="&lt;svg ...&gt;&lt;/svg&gt;" style="' + inp + ';font-family:monospace;font-size:12px"></textarea>'
+            '<label style="display:flex;gap:8px;align-items:center;font-weight:900;margin:10px 0"><input type="checkbox" name="on" value="1"' + (" checked" if cfg["on"] else "") + ' style="width:18px;height:18px"> مفعّل</label>'
+            '<button class="btn" type="submit" style="width:100%">حفظ تصميم الصندوق</button></form>'
+            '<form method="POST" onsubmit="' + _RING_CONF + '" style="margin-top:8px"><input type="hidden" name="action" value="card_reset">'
+            '<button class="btn btn-ghost" type="submit" style="width:100%">إرجاع للتصميم الافتراضي</button></form>')
+    return ('<div class="card" style="padding:14px;margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:4px">صندوق البروفايل (صفحة الحساب)</h3>'
+            '<div style="font-size:12px;color:var(--muted);margin-bottom:10px">الحالة: ' + stt + '</div>' + prev + form + '</div>' + _RING_CARD_JS)
+
+
+def _ring_row_html(pv, name, key, kind, is_off, deletable):
+    h = ('<div class="card" style="padding:10px 12px;margin-bottom:8px;display:flex;align-items:center;gap:10px' + (";opacity:.55" if is_off else "") + '">' + pv +
+         '<div style="flex:1;min-width:0"><div style="font-weight:900">' + esc(name) + '</div>'
+         '<div style="font-size:11px;color:var(--muted)" dir="ltr">' + esc(key) + ' | ' + kind + (" | off" if is_off else "") + '</div></div>'
+         '<form method="POST" style="margin:0"><input type="hidden" name="action" value="toggle"><input type="hidden" name="key" value="' + esc(key) + '">'
+         '<button class="btn btn-ghost btn-sm" type="submit">' + ("تفعيل" if is_off else "تعطيل") + '</button></form>')
+    if deletable:
+        h += ('<form method="POST" style="margin:0" onsubmit="' + _RING_CONF + '"><input type="hidden" name="action" value="delete">'
+              '<input type="hidden" name="key" value="' + esc(key) + '"><button class="btn btn-sm" type="submit" style="background:var(--danger)">حذف</button></form>')
+    return h + '</div>'
+
+
+@app.route("/admin/rings", methods=["GET", "POST"])
+@admin_required
+def admin_rings():
+    _ring_ensure()
+    _chat_ensure()
+    if request.method == "POST":
+        if not _chat_origin_ok():
+            return "طلب مرفوض", 403
+        try:
+            flash(_ring_admin_action(request.form.get("action", "")), "success")
+        except ValueError as e:
+            flash(str(e), "error")
+        return redirect(url_for("admin_rings"))
+    inp = "width:100%;background:var(--bg2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px;font-family:inherit;box-sizing:border-box"
+    off = _ring_off()
+    cust = _ring_custom_all()
+    rows = ""
+    for k, v in _RING_DEF.items():
+        pv = ('<div style="width:48px;height:48px;border-radius:50%;background:' + v[1] + ';display:flex;align-items:center;justify-content:center;flex-shrink:0">'
+              '<div style="width:36px;height:36px;border-radius:50%;background:var(--bg2)"></div></div>')
+        rows += _ring_row_html(pv, v[0], k, "default", k in off, False)
+    for k, c in cust.items():
+        pv = ('<div style="position:relative;width:48px;height:48px;flex-shrink:0"><div style="position:absolute;top:6px;left:6px;width:36px;height:36px;border-radius:50%;background:var(--bg2)"></div>'
+              '<img src="' + _ring_custom_src(c) + '" alt="" style="position:absolute;top:0;left:0;width:100%;height:100%"></div>')
+        rows += _ring_row_html(pv, c["name"], k, "custom", not c["enabled"], True)
+    addf = ('<div class="card" style="padding:14px;margin-bottom:14px"><h3 style="font-size:16px;margin-bottom:10px">إضافة إطار جديد</h3>'
+            '<form method="POST" enctype="multipart/form-data"><input type="hidden" name="action" value="add">'
+            '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">'
+            '<input name="name" maxlength="30" placeholder="اسم الإطار" required style="' + inp + '">'
+            '<input name="key" maxlength="20" placeholder="key (a-z 0-9 _)" dir="ltr" required style="' + inp + '"></div>'
+            '<label style="font-size:12px;color:var(--muted)">رفع صورة PNG أو GIF أو JPEG أو SVG</label>'
+            '<input id="rfile" type="file" name="file" accept=".png,.gif,.jpg,.jpeg,.svg,image/png,image/gif,image/jpeg,image/svg+xml" onchange="ringPrev()" style="' + inp + ';margin:4px 0 8px">'
+            '<label style="font-size:12px;color:var(--muted)">أو الصق كود SVG</label>'
+            '<textarea id="rsvg" name="svg" rows="5" dir="ltr" oninput="ringPrev()" placeholder="&lt;svg ...&gt;&lt;/svg&gt;" style="' + inp + ';margin:4px 0 8px;font-family:monospace;font-size:12px"></textarea>'
+            '<div style="display:flex;justify-content:center;margin-bottom:10px"><div style="position:relative;width:96px;height:96px">'
+            '<div style="position:absolute;top:12px;left:12px;width:72px;height:72px;border-radius:50%;background:var(--bg2)"></div>'
+            '<img id="rprev" alt="" style="position:absolute;top:0;left:0;width:100%;height:100%"></div></div>'
+            '<button class="btn" type="submit" style="width:100%">حفظ الإطار</button></form></div>')
+    body = ('<div class="container" style="max-width:640px"><div class="section-title">إطارات البروفايل</div>' + _ring_card_form() + addf +
+            '<div style="font-weight:900;margin:6px 2px 8px">الإطارات (' + str(len(_RING_DEF)) + ' افتراضية + ' + str(len(cust)) + ' مخصصة)</div>' + rows +
+            '<div style="margin-top:12px"><a href="/admin" class="btn btn-ghost btn-sm">رجوع للوحة</a></div></div>' + _RING_JS)
+    return page("admin_rings", body=body)
+
+
+def _ring_html(avatar, username, size, rg, margin=""):
+    _cd = _ring_custom_all().get(rg)
+    if _cd is not None:
+        if not _cd["enabled"]:
+            return ""
+        return _ring_custom_html(avatar, username, size, _cd, margin)
+    if rg in _ring_off():
+        return ""
+    R = _RING_DEF.get(rg)
+    if not R:
+        return ""
+    w = max(2, round(size * 0.1))
+    T = size + w * 2 + 4
+    if avatar:
+        inner = '<img src="/static/avatars/' + esc(avatar) + '" alt="" style="width:100%;height:100%;object-fit:cover;display:block">'
+    else:
+        inner = esc((username or "?")[:1].upper())
+    return ('<div style="position:relative;flex-shrink:0;width:%dpx;height:%dpx;display:flex;align-items:center;justify-content:center;%s">'
+            '<div class="%s" style="position:absolute;top:0;left:0;right:0;bottom:0;border-radius:50%%;background:%s;box-shadow:0 0 %dpx %s88"></div>'
+            '<div style="position:relative;width:%dpx;height:%dpx;border-radius:50%%;overflow:hidden;box-shadow:0 0 0 2px var(--card);background:var(--bg2);'
+            'display:flex;align-items:center;justify-content:center;color:#fff;font-weight:900;font-size:%dpx">%s</div></div>'
+            % (T, T, margin, "chRingSpin" if R[3] else "", R[1], w * 3, R[2], size, size, int(size * 0.4), inner))
+
+
+def ring_or(old_html, avatar, username, size, uid, margin=""):
+    rg = user_ring(uid)
+    return _ring_html(avatar, username, size, rg, margin) or old_html
+
+
+def _ring_picker_html(u):
+    cur = user_ring(u["user_id"])
+    cells = ""
+    for k in [""] + _ring_pick_keys():
+        if k:
+            pic = _ring_html(u["avatar"], u["username"], 30, k)
+            nm = _ring_all_defs()[k][0]
+        else:
+            pic = _ring_html("", "", 0, "") or (
+                ('<img src="/static/avatars/' + esc(u["avatar"]) + '" alt="" style="width:30px;height:30px;border-radius:50%;object-fit:cover;display:block">')
+                if u["avatar"] else
+                '<div style="width:30px;height:30px;border-radius:50%;background:var(--bg2);display:flex;align-items:center;justify-content:center;font-weight:900">' + esc((u["username"] or "?")[:1].upper()) + '</div>')
+            nm = "بدون"
+        on = (k == cur)
+        cells += ('<div data-r="%s" onclick="pickRing(this.dataset.r)" style="cursor:pointer;padding:4px 2px;border-radius:12px;border:2px solid %s;background:%s;'
+                  'display:flex;flex-direction:column;align-items:center;gap:3px">%s<div style="font-size:10px;color:var(--muted)">%s</div></div>'
+                  % (k, "var(--primary)" if on else "transparent", "var(--bg2)" if on else "transparent", pic, nm))
+    return ('<div class="card" style="margin-bottom:20px;">'
+            '<h3 style="font-size:16px;margin-bottom:6px;">إطار الصورة</h3>'
+            '<div style="font-size:12px;color:var(--muted);margin-bottom:12px">يظهر حول صورتك في كل مكان بالموقع</div>'
+            '<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px;justify-items:center">' + cells + '</div>'
+            '<script>function pickRing(k){fetch("/chat/ring",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",'
+            'body:JSON.stringify({ring:k})}).then(function(r){return r.json();}).then(function(j){if(j.ok){location.reload();}else{alert(j.msg||"خطأ");}});}</script>'
+            '</div>')
+
+
+@app.route("/chat/ring", methods=["POST"])
+@login_required
+def chat_ring():
+    _chat_ensure()
+    if not _chat_origin_ok():
+        return jsonify(ok=False, msg="طلب مرفوض"), 403
+    u = current_user()
+    k = str((request.get_json(silent=True) or {}).get("ring", ""))
+    if k and k not in _ring_pick_keys():
+        return jsonify(ok=False, msg="إطار غير صحيح")
+    if k:
+        db().execute("INSERT INTO chat_rings(user_id, ring) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET ring=excluded.ring", (u["user_id"], k))
+    else:
+        db().execute("DELETE FROM chat_rings WHERE user_id=?", (u["user_id"],))
+    db().commit()
+    return jsonify(ok=True)
+
+
+@app.route("/chat/profile/<int:uid>")
+@login_required
+def chat_profile(uid):
+    _chat_ensure()
+    u = current_user()
+    r = db().execute("SELECT user_id, username, is_admin, created_at, avatar FROM users WHERE user_id=? AND is_banned=0", (uid,)).fetchone()
+    if not r:
+        return jsonify(ok=False, msg="المستخدم غير موجود")
+    n = db().execute("SELECT COUNT(*) c FROM chat_messages WHERE sender_id=? AND to_id IS NULL AND deleted=0", (uid,)).fetchone()["c"]
+    bl = db().execute("SELECT 1 FROM chat_blocks WHERE user_id=? AND blocked_id=?", (u["user_id"], uid)).fetchone()
+    return jsonify(ok=True, name=r["username"], av=(r["avatar"] or ""), rg=_ring_rg_js(_chat_ring_map([uid]).get(uid, "")), adm=bool(r["is_admin"]), since=(r["created_at"] or "")[:10], msgs=n, me=(uid == u["user_id"]), blocked=bool(bl))
+
+
+# CHAT_UI_V14
+# CHAT_SUPPORT_V15
+_CHAT_PAGE = """<div class="container" style="max-width:720px;padding:8px 10px 0">
+<div style="display:none">
+  <div class="section-title" style="margin:0">دردشة <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block;vertical-align:middle;flex-shrink:0"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h.01M12 10h.01M16 10h.01"/></svg></div>
+  
+</div>
+<details id="chNote" style="font-size:12px;line-height:1.7;color:var(--muted);background:var(--card);border:1px solid var(--border);border-radius:12px;padding:6px 12px;margin-bottom:6px"><summary style="cursor:pointer;font-weight:800;color:var(--text)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block;vertical-align:middle;flex-shrink:0"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg> لا تشارك كلمة المرور أو أكواد التفعيل أو بيانات الدفع مع أي شخص.</summary><div style="margin-top:6px">الإدارة لا تطلبها منك أبداً. للتواصل مع الإدارة اضغط <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block;vertical-align:middle;flex-shrink:0"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V5M2 13v3M22 13v3M9 13v1M15 13v1M9 17h6"/><circle cx="12" cy="4" r="1"/></svg> داخل صندوق الدردشة.</div></details>
+<div style="display:flex;gap:8px;margin-bottom:10px">
+  <button id="tPub" type="button" class="btn" style="flex:1;padding:11px 8px">عامة</button>
+  <button id="tDm" type="button" class="btn btn-ghost" style="flex:1;padding:11px 8px">رسائل خاصة <span id="dmN"></span></button>
+  <div style="position:relative"><button id="chBgBtn" type="button" aria-label="الخلفية" title="خلفية الدردشة" style="width:40px;height:40px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--card);border:1px solid var(--border);color:var(--primary2);padding:0;cursor:pointer"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.5-.7 1.5-1.5 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.8.7-1.5 1.5-1.5H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.8-10-8.8z"/></svg></button><div id="chBgPop" style="display:none;position:absolute;left:0;top:46px;z-index:50;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:10px;box-shadow:0 10px 30px rgba(0,0,0,.45);gap:10px;flex-wrap:wrap;width:196px;direction:rtl"></div></div>
+</div>
+<div id="chList" style="display:none">
+  <style>#chFind:focus{outline:none;border-color:var(--primary2)}</style>
+  <div class="card" style="padding:10px;margin-bottom:10px;display:flex;gap:8px;align-items:center">
+    <input id="chFind" autocomplete="off" maxlength="40" placeholder="ابحث بالاسم أو الآيدي..." style="flex:1;min-width:0;padding:12px 16px;background:var(--bg2);color:var(--text);border:1px solid var(--border);border-radius:24px">
+    <button id="chGo" type="button" aria-label="بحث" style="width:44px;height:44px;border-radius:50%;border:0;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:var(--gradient);color:#fff;padding:0;cursor:pointer"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
+  </div>
+  <div id="chRes" style="display:none;gap:8px"></div>
+  <div id="chConvos" style="display:grid;gap:8px"></div>
+</div>
+<div id="chRoom">
+  <div id="chHead" style="display:none;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+    <button id="chBack" type="button" class="btn btn-ghost btn-sm">رجوع</button>
+    <b id="chName"></b>
+    <button id="chBlk" type="button" class="btn btn-ghost btn-sm">حظر</button>
+  </div>
+  <div id="chWrap" class="chWrap" data-bg="doodle">
+  <div id="chBox" style="height:60vh;min-height:220px;overflow-y:auto;overscroll-behavior:contain;background:transparent;border-radius:16px;padding:8px 10px 78px;position:relative;z-index:1"></div>
+  <button id="chDown" type="button" aria-label="للأسفل" style="display:none;position:absolute;left:12px;bottom:16px;z-index:6;width:40px;height:40px;border-radius:50%;align-items:center;justify-content:center;background:var(--card);border:1px solid var(--border);color:var(--text);padding:0;box-shadow:0 4px 14px rgba(0,0,0,.4);cursor:pointer"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+  <a href="/support" class="chSup" title="التواصل مع الدعم" style="position:absolute;right:22px;bottom:18px;z-index:5;filter:drop-shadow(0 2px 6px rgba(0,0,0,.45));direction:rtl;display:flex;flex-direction:column;align-items:center;gap:2px;text-decoration:none"><span style="width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--card);border:2px solid var(--primary);color:var(--primary)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V5M2 13v3M22 13v3M9 13v1M15 13v1M9 17h6"/><circle cx="12" cy="4" r="1"/></svg></span><span style="font-size:10px;font-weight:800;color:var(--text)">الدعم</span></a>
+  </div>
+  <style>.refresh-float-btn,.refresh-float-btn-force{display:none!important}@keyframes chSpin{to{transform:rotate(360deg)}}@keyframes chBotFloat{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}@keyframes chBotPulse{0%{box-shadow:0 0 0 0 rgba(120,120,255,.5)}70%{box-shadow:0 0 0 9px rgba(120,120,255,0)}100%{box-shadow:0 0 0 0 rgba(120,120,255,0)}}.chSup{animation:chBotFloat 2.6s ease-in-out infinite}.chSup span:first-child{animation:chBotPulse 2.6s ease-out infinite}.chRingSpin{animation:chSpin 4s linear infinite}@media(prefers-reduced-motion:reduce){.chSup,.chSup span:first-child,.chRingSpin{animation:none}}.chWrap{position:relative;border:1px solid var(--border);border-radius:16px;overflow:hidden;background:linear-gradient(160deg,#0e1326,#151b3d 55%,#0c1a2c)}.chWrap::before{content:"";position:absolute;top:0;right:0;bottom:0;left:0;z-index:0;pointer-events:none;background:#fff;opacity:.1;-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22260%22 height=%22260%22 viewBox=%220 0 260 260%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%221.5%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cg transform=%22translate(14 12) rotate(-12 12 12) scale(0.9)%22%3E%3Cpath d=%22M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(92 6) rotate(10 12 12) scale(0.8)%22%3E%3Cpath d=%22M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z%22/%3E%3C/g%3E%3Cg transform=%22translate(168 14) rotate(-8 12 12) scale(0.95)%22%3E%3Cpath d=%22M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(226 8) rotate(15 12 12) scale(0.9)%22%3E%3Cpath d=%22M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z%22/%3E%3C/g%3E%3Cg transform=%22translate(50 52) rotate(6 12 12) scale(1)%22%3E%3Cpath d=%22M18 10h-1.3A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z%22/%3E%3C/g%3E%3Cg transform=%22translate(128 56) rotate(-10 12 12) scale(0.95)%22%3E%3Cpath d=%22M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z%22/%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%224%22/%3E%3C/g%3E%3Cg transform=%22translate(200 62) rotate(12 12 12) scale(0.85)%22%3E%3Cpath d=%22M9 18V5l12-2v13%22/%3E%3Ccircle cx=%226%22 cy=%2218%22 r=%223%22/%3E%3Ccircle cx=%2218%22 cy=%2216%22 r=%223%22/%3E%3C/g%3E%3Cg transform=%22translate(8 98) rotate(8 12 12) scale(0.95)%22%3E%3Crect x=%223%22 y=%228%22 width=%2218%22 height=%224%22/%3E%3Crect x=%225%22 y=%2212%22 width=%2214%22 height=%229%22/%3E%3Cpath d=%22M12 8v13M12 8H7.5a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8zM12 8h4.5a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8z%22/%3E%3C/g%3E%3Cg transform=%22translate(84 102) rotate(-14 12 12) scale(0.9)%22%3E%3Cpath d=%22M13 2L3 14h9l-1 8 10-12h-9z%22/%3E%3C/g%3E%3Cg transform=%22translate(150 100) rotate(6 12 12) scale(0.85)%22%3E%3Cpath d=%22M18 8h1a4 4 0 0 1 0 8h-1M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4zM6 1v3M10 1v3M14 1v3%22/%3E%3C/g%3E%3Cg transform=%22translate(218 108) rotate(-6 12 12) scale(0.9)%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%2210%22/%3E%3Cpath d=%22M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01%22/%3E%3C/g%3E%3Cg transform=%22translate(40 148) rotate(10 12 12) scale(0.85)%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%224%22/%3E%3Cpath d=%22M12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4%22/%3E%3C/g%3E%3Cg transform=%22translate(112 150) rotate(14 12 12) scale(0.7)%22%3E%3Cpath d=%22M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(176 146) rotate(-10 12 12) scale(0.9)%22%3E%3Cpath d=%22M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z%22/%3E%3C/g%3E%3Cg transform=%22translate(238 152) rotate(12 12 12) scale(0.7)%22%3E%3Cpath d=%22M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(10 196) rotate(-18 12 12) scale(0.85)%22%3E%3Cpath d=%22M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z%22/%3E%3C/g%3E%3Cg transform=%22translate(70 198) rotate(-6 12 12) scale(0.9)%22%3E%3Cpath d=%22M18 10h-1.3A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z%22/%3E%3C/g%3E%3Cg transform=%22translate(142 196) rotate(10 12 12) scale(0.8)%22%3E%3Cpath d=%22M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z%22/%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%224%22/%3E%3C/g%3E%3Cg transform=%22translate(204 198) rotate(-12 12 12) scale(0.8)%22%3E%3Crect x=%223%22 y=%228%22 width=%2218%22 height=%224%22/%3E%3Crect x=%225%22 y=%2212%22 width=%2214%22 height=%229%22/%3E%3Cpath d=%22M12 8v13M12 8H7.5a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8zM12 8h4.5a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8z%22/%3E%3C/g%3E%3Cg transform=%22translate(250 206) rotate(8 12 12) scale(0.7)%22%3E%3Cpath d=%22M9 18V5l12-2v13%22/%3E%3Ccircle cx=%226%22 cy=%2218%22 r=%223%22/%3E%3Ccircle cx=%2218%22 cy=%2216%22 r=%223%22/%3E%3C/g%3E%3Ccircle cx=%2264%22 cy=%2216%22 r=%221.6%22/%3E%3Ccircle cx=%22120%22 cy=%2224%22 r=%221.6%22/%3E%3Ccircle cx=%22196%22 cy=%2236%22 r=%221.6%22/%3E%3Ccircle cx=%2228%22 cy=%2276%22 r=%221.6%22/%3E%3Ccircle cx=%22108%22 cy=%2280%22 r=%221.6%22/%3E%3Ccircle cx=%22176%22 cy=%2286%22 r=%221.6%22/%3E%3Ccircle cx=%22250%22 cy=%2286%22 r=%221.6%22/%3E%3Ccircle cx=%2260%22 cy=%22124%22 r=%221.6%22/%3E%3Ccircle cx=%22140%22 cy=%22128%22 r=%221.6%22/%3E%3Ccircle cx=%22204%22 cy=%22134%22 r=%221.6%22/%3E%3Ccircle cx=%2224%22 cy=%22176%22 r=%221.6%22/%3E%3Ccircle cx=%2296%22 cy=%22178%22 r=%221.6%22/%3E%3Ccircle cx=%22176%22 cy=%22178%22 r=%221.6%22/%3E%3Ccircle cx=%22240%22 cy=%22184%22 r=%221.6%22/%3E%3Ccircle cx=%2250%22 cy=%22236%22 r=%221.6%22/%3E%3Ccircle cx=%22120%22 cy=%22238%22 r=%221.6%22/%3E%3Ccircle cx=%22190%22 cy=%22240%22 r=%221.6%22/%3E%3Ccircle cx=%22236%22 cy=%22238%22 r=%221.6%22/%3E%3C/svg%3E");mask-image:url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22260%22 height=%22260%22 viewBox=%220 0 260 260%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%221.5%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cg transform=%22translate(14 12) rotate(-12 12 12) scale(0.9)%22%3E%3Cpath d=%22M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(92 6) rotate(10 12 12) scale(0.8)%22%3E%3Cpath d=%22M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z%22/%3E%3C/g%3E%3Cg transform=%22translate(168 14) rotate(-8 12 12) scale(0.95)%22%3E%3Cpath d=%22M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(226 8) rotate(15 12 12) scale(0.9)%22%3E%3Cpath d=%22M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z%22/%3E%3C/g%3E%3Cg transform=%22translate(50 52) rotate(6 12 12) scale(1)%22%3E%3Cpath d=%22M18 10h-1.3A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z%22/%3E%3C/g%3E%3Cg transform=%22translate(128 56) rotate(-10 12 12) scale(0.95)%22%3E%3Cpath d=%22M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z%22/%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%224%22/%3E%3C/g%3E%3Cg transform=%22translate(200 62) rotate(12 12 12) scale(0.85)%22%3E%3Cpath d=%22M9 18V5l12-2v13%22/%3E%3Ccircle cx=%226%22 cy=%2218%22 r=%223%22/%3E%3Ccircle cx=%2218%22 cy=%2216%22 r=%223%22/%3E%3C/g%3E%3Cg transform=%22translate(8 98) rotate(8 12 12) scale(0.95)%22%3E%3Crect x=%223%22 y=%228%22 width=%2218%22 height=%224%22/%3E%3Crect x=%225%22 y=%2212%22 width=%2214%22 height=%229%22/%3E%3Cpath d=%22M12 8v13M12 8H7.5a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8zM12 8h4.5a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8z%22/%3E%3C/g%3E%3Cg transform=%22translate(84 102) rotate(-14 12 12) scale(0.9)%22%3E%3Cpath d=%22M13 2L3 14h9l-1 8 10-12h-9z%22/%3E%3C/g%3E%3Cg transform=%22translate(150 100) rotate(6 12 12) scale(0.85)%22%3E%3Cpath d=%22M18 8h1a4 4 0 0 1 0 8h-1M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4zM6 1v3M10 1v3M14 1v3%22/%3E%3C/g%3E%3Cg transform=%22translate(218 108) rotate(-6 12 12) scale(0.9)%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%2210%22/%3E%3Cpath d=%22M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01%22/%3E%3C/g%3E%3Cg transform=%22translate(40 148) rotate(10 12 12) scale(0.85)%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%224%22/%3E%3Cpath d=%22M12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4%22/%3E%3C/g%3E%3Cg transform=%22translate(112 150) rotate(14 12 12) scale(0.7)%22%3E%3Cpath d=%22M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(176 146) rotate(-10 12 12) scale(0.9)%22%3E%3Cpath d=%22M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z%22/%3E%3C/g%3E%3Cg transform=%22translate(238 152) rotate(12 12 12) scale(0.7)%22%3E%3Cpath d=%22M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(10 196) rotate(-18 12 12) scale(0.85)%22%3E%3Cpath d=%22M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z%22/%3E%3C/g%3E%3Cg transform=%22translate(70 198) rotate(-6 12 12) scale(0.9)%22%3E%3Cpath d=%22M18 10h-1.3A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z%22/%3E%3C/g%3E%3Cg transform=%22translate(142 196) rotate(10 12 12) scale(0.8)%22%3E%3Cpath d=%22M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z%22/%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%224%22/%3E%3C/g%3E%3Cg transform=%22translate(204 198) rotate(-12 12 12) scale(0.8)%22%3E%3Crect x=%223%22 y=%228%22 width=%2218%22 height=%224%22/%3E%3Crect x=%225%22 y=%2212%22 width=%2214%22 height=%229%22/%3E%3Cpath d=%22M12 8v13M12 8H7.5a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8zM12 8h4.5a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8z%22/%3E%3C/g%3E%3Cg transform=%22translate(250 206) rotate(8 12 12) scale(0.7)%22%3E%3Cpath d=%22M9 18V5l12-2v13%22/%3E%3Ccircle cx=%226%22 cy=%2218%22 r=%223%22/%3E%3Ccircle cx=%2218%22 cy=%2216%22 r=%223%22/%3E%3C/g%3E%3Ccircle cx=%2264%22 cy=%2216%22 r=%221.6%22/%3E%3Ccircle cx=%22120%22 cy=%2224%22 r=%221.6%22/%3E%3Ccircle cx=%22196%22 cy=%2236%22 r=%221.6%22/%3E%3Ccircle cx=%2228%22 cy=%2276%22 r=%221.6%22/%3E%3Ccircle cx=%22108%22 cy=%2280%22 r=%221.6%22/%3E%3Ccircle cx=%22176%22 cy=%2286%22 r=%221.6%22/%3E%3Ccircle cx=%22250%22 cy=%2286%22 r=%221.6%22/%3E%3Ccircle cx=%2260%22 cy=%22124%22 r=%221.6%22/%3E%3Ccircle cx=%22140%22 cy=%22128%22 r=%221.6%22/%3E%3Ccircle cx=%22204%22 cy=%22134%22 r=%221.6%22/%3E%3Ccircle cx=%2224%22 cy=%22176%22 r=%221.6%22/%3E%3Ccircle cx=%2296%22 cy=%22178%22 r=%221.6%22/%3E%3Ccircle cx=%22176%22 cy=%22178%22 r=%221.6%22/%3E%3Ccircle cx=%22240%22 cy=%22184%22 r=%221.6%22/%3E%3Ccircle cx=%2250%22 cy=%22236%22 r=%221.6%22/%3E%3Ccircle cx=%22120%22 cy=%22238%22 r=%221.6%22/%3E%3Ccircle cx=%22190%22 cy=%22240%22 r=%221.6%22/%3E%3Ccircle cx=%22236%22 cy=%22238%22 r=%221.6%22/%3E%3C/svg%3E");-webkit-mask-size:260px 260px;mask-size:260px 260px}[data-theme="light"] .chWrap::before{background:#1e293b;opacity:.1}[data-theme="light"] .chWrap[data-bg="doodle"]{background:linear-gradient(160deg,#e6ecff,#f1e7ff 55%,#e2f3ff)}.chWrap[data-bg="aurora"]{background:linear-gradient(150deg,#1b1147,#3b1d7a 45%,#0e5a7a)}.chWrap[data-bg="night"]{background:#05060a}.chWrap[data-bg="sunset"]{background:linear-gradient(160deg,#3a1244,#8a2a5c 50%,#c2552d)}.chWrap[data-bg="forest"]{background:linear-gradient(160deg,#08201c,#0f4a3c 55%,#1c6b4a)}.chWrap[data-bg="plain"]{background:var(--bg2)}.chWrap[data-bg="plain"]::before{display:none}.chSendBtn{width:48px;height:48px;border-radius:50%;border:0;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:var(--gradient);color:#fff;box-shadow:0 4px 14px rgba(99,102,241,.45);opacity:.78;transition:transform .15s,opacity .2s;cursor:pointer;padding:0}.chSendBtn.on{opacity:1}.chSendBtn:active{transform:scale(.88)}.chSendBtn svg{transform:scaleX(-1)}html.chLock,html.chLock body{overflow:hidden;overscroll-behavior:none}html.chKb .bottom-nav,html.chKb #chNote,html.chKb #topNavWrap,html.chKb #pageHead{display:none!important}html.chLock body.mt-ready .container{animation:none!important;transform:none!important}html.chKb #chRoom{position:fixed;left:0;right:0;top:0;z-index:9000;display:flex!important;flex-direction:column;background:var(--bg);padding:6px 8px;box-sizing:border-box}html.chKb #chRoom .chWrap{flex:1 1 0;min-height:0}html.chKb #chBox{height:100%!important;min-height:0!important}html.chKb .chTabs{display:none!important}#chIn:focus{outline:none;border-color:var(--primary2)}.chSw{width:40px;height:40px;border-radius:50%;border:2px solid var(--border);cursor:pointer;padding:0}.chSw.sel{border-color:var(--primary2);box-shadow:0 0 0 2px var(--primary2)}</style>
+  <div id="chBar" style="display:flex;gap:8px;margin-top:8px;align-items:center">
+    <input id="chIn" maxlength="500" autocomplete="off" placeholder="اكتب رسالة..." style="flex:1;min-width:0;padding:13px 18px;background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:26px">
+    <button id="chSend" type="button" class="chSendBtn" aria-label="إرسال"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg></button>
+  </div>
+</div>
+<div id="chMsg" style="font-size:13px;margin-top:4px;min-height:0"></div>
+</div>
+<script>
+(function(){
+  var ME=__ME__, ADMIN=__ADMIN__, OPEN=__WITH__, room='pub', last=0, tmr=null, first=true, view='pub';
+  var $=function(i){return document.getElementById(i);};
+  function el(t,css,txt){var e=document.createElement(t);if(css)e.style.cssText=css;if(txt!=null)e.textContent=txt;return e;}
+  function post(u,d){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify(d||{})}).then(function(r){return r.json();});}
+  function get(u){return fetch(u,{credentials:'same-origin'}).then(function(r){return r.json();});}
+  function say(t,ok){var m=$('chMsg');m.textContent=t||'';m.style.color=ok?'var(--success)':'var(--danger)';if(typeof fit==='function')fit();}
+  function fmt(t){try{return new Date(String(t).replace(' ','T')+'Z').toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}catch(e){return '';}}
+  var RINGS={
+    gold:{n:'ذهبي',g:'conic-gradient(#fde68a,#f59e0b,#b45309,#fde68a,#f59e0b,#fde68a)',glow:'#f59e0b'},
+    neon:{n:'نيون',g:'conic-gradient(#22d3ee,#6366f1,#a855f7,#22d3ee)',glow:'#6366f1',spin:1},
+    fire:{n:'ناري',g:'conic-gradient(#ef4444,#f97316,#facc15,#ef4444)',glow:'#f97316',spin:1},
+    ocean:{n:'محيط',g:'conic-gradient(#06b6d4,#3b82f6,#1e3a8a,#06b6d4)',glow:'#3b82f6'},
+    emerald:{n:'زمردي',g:'conic-gradient(#34d399,#059669,#a7f3d0,#34d399)',glow:'#10b981'},
+    royal:{n:'ملكي',g:'conic-gradient(#c084fc,#ec4899,#7c3aed,#c084fc)',glow:'#a855f7',spin:1},
+    rainbow:{n:'ألوان',g:'conic-gradient(#ef4444,#f59e0b,#eab308,#22c55e,#06b6d4,#3b82f6,#d946ef,#ef4444)',glow:'#a855f7',spin:1},
+    ice:{n:'جليدي',g:'conic-gradient(#e0f2fe,#7dd3fc,#ffffff,#7dd3fc,#e0f2fe)',glow:'#7dd3fc'},
+    dark:{n:'ظلام',g:'conic-gradient(#111111,#6b7280,#111111,#9ca3af,#111111)',glow:'#6b7280'}
+  };
+  function av(n,sz,img,rg){
+    var d=avBase(n,sz,img), R=RINGS[rg];
+    if(!R&&typeof rg==='string'&&rg.indexOf('c:')===0){
+      var w2=Math.max(2,Math.round(sz*0.1)), T2=sz+w2*2+4;
+      var o2=el('div','position:relative;flex-shrink:0;width:'+T2+'px;height:'+T2+'px;display:flex;align-items:center;justify-content:center');
+      var im2=document.createElement('img');im2.alt='';im2.src=rg.slice(2);
+      im2.style.cssText='position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;object-fit:contain;z-index:2';
+      d.style.position='relative';o2.appendChild(d);o2.appendChild(im2);return o2;
+    }
+    if(!R)return d;
+    var w=Math.max(2,Math.round(sz*0.1)), T=sz+w*2+4;
+    var o=el('div','position:relative;flex-shrink:0;width:'+T+'px;height:'+T+'px;display:flex;align-items:center;justify-content:center');
+    var r=el('div','position:absolute;top:0;left:0;right:0;bottom:0;border-radius:50%;background:'+R.g+';box-shadow:0 0 '+(w*3)+'px '+R.glow+'88');
+    if(R.spin)r.className='chRingSpin';
+    d.style.position='relative';d.style.boxShadow='0 0 0 2px var(--card)';
+    o.appendChild(r);o.appendChild(d);return o;
+  }
+  function hue(n){var h=0;for(var i=0;i<n.length;i++)h=(h*31+n.charCodeAt(i))%360;return h;}
+  function avBase(n,sz,img){
+    var L=(n||'?').charAt(0).toUpperCase();
+    var d=el('div','width:'+sz+'px;height:'+sz+'px;border-radius:50%;overflow:hidden;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:'+Math.round(sz*0.45)+'px;color:#fff;background:linear-gradient(135deg,hsl('+hue(n)+',70%,52%),hsl('+((hue(n)+45)%360)+',70%,38%))',L);
+    if(img){var im=document.createElement('img');im.alt='';im.style.cssText='width:100%;height:100%;object-fit:cover;display:block';im.onerror=function(){d.textContent=L;};im.src='/static/avatars/'+encodeURIComponent(img);d.textContent='';d.appendChild(im);}
+    return d;
+  }
+  function stat(k,v){var d=el('div','flex:1;background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:10px 6px');d.appendChild(el('div','font-size:15px;font-weight:900',v));d.appendChild(el('div','font-size:11px;color:var(--muted);margin-top:2px',k));return d;}
+  function prof(uid){
+    if(!uid)return;
+    get('/chat/profile/'+uid).then(function(j){
+      if(!j.ok){say(j.msg||'تعذّر عرض الملف',false);return;}
+      var ov=el('div','position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.6);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px');
+      var c=el('div','width:100%;max-width:320px;background:var(--card);border:1px solid var(--border);border-radius:22px;padding:24px 18px 18px;text-align:center;box-shadow:0 12px 40px rgba(0,0,0,.5)');
+      var a;function big(rg){var x=av(j.name,88,j.av,rg);x.style.margin='0 auto 12px';x.style.borderRadius='50%';x.style.boxShadow='0 6px 20px rgba(0,0,0,.35)';if(a)c.replaceChild(x,a);else c.appendChild(x);a=x;}big(j.rg);
+      c.appendChild(el('div','font-size:21px;font-weight:900;word-break:break-word',j.name));
+      if(j.adm)c.appendChild(el('div','display:inline-block;margin-top:6px;font-size:11px;font-weight:900;padding:3px 12px;border-radius:12px;background:var(--success);color:#fff','الإدارة'));
+      var row=el('div','display:flex;gap:8px;margin:16px 0 14px');row.appendChild(stat('عضو منذ',j.since||'-'));row.appendChild(stat('رسائل عامة',String(j.msgs)));c.appendChild(row);
+      if(j.me){var ea=el('a','display:block;margin:0 0 14px;font-size:12px;color:var(--primary2);text-decoration:none','تغيير إطار الصورة من تعديل البروفايل');ea.href='/profile/edit';c.appendChild(ea);}
+      function close(){ov.remove();if(window.__chRingChanged){window.__chRingChanged=0;enter(room,$('chName').textContent);}}
+      if(!j.me){
+        var bm=el('button','width:100%;margin-bottom:8px','مراسلة خاصة');bm.type='button';bm.className='btn';bm.onclick=function(){close();show('dm');enter(String(uid),j.name);};c.appendChild(bm);
+        var bb=el('button','width:100%;margin-bottom:8px',j.blocked?'إلغاء الحظر':'حظر المستخدم');bb.type='button';bb.className='btn btn-ghost';bb.onclick=function(){post('/chat/block/'+uid).then(function(k){if(k.ok){say(k.blocked?'تم حظر المستخدم':'أُلغي الحظر',true);close();}});};c.appendChild(bb);
+      }
+      var bc=el('button','width:100%','إغلاق');bc.type='button';bc.className='btn btn-ghost';bc.onclick=close;c.appendChild(bc);
+      ov.onclick=function(e){if(e.target===ov)close();};ov.appendChild(c);document.body.appendChild(ov);
+    });
+  }
+  var lastM=null,lastDay='';
+  var WD=['الأحد','الاثنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت'];
+  function pd(t){var d=new Date(String(t).replace(' ','T')+'Z');return isNaN(d.getTime())?null:d;}
+  function dkey(d){return d.getFullYear()+'-'+d.getMonth()+'-'+d.getDate();}
+  function dlabel(d){
+    var n=new Date(), a=new Date(n.getFullYear(),n.getMonth(),n.getDate()), b=new Date(d.getFullYear(),d.getMonth(),d.getDate());
+    var diff=Math.round((a-b)/86400000);
+    if(diff===0)return 'اليوم';
+    if(diff===1)return 'أمس';
+    if(diff>1&&diff<7)return WD[d.getDay()];
+    var mm=d.getMonth()+1, dd=d.getDate();
+    return d.getFullYear()+'/'+(mm<10?'0':'')+mm+'/'+(dd<10?'0':'')+dd;
+  }
+  function addMsg(box,m){
+    var d=pd(m.t), k=d?dkey(d):'';
+    if(d&&k!==lastDay){
+      var s=el('div','display:flex;justify-content:center;margin:12px 0 6px');
+      s.appendChild(el('span','font-size:11px;font-weight:800;color:#fff;background:rgba(15,20,40,.55);border:1px solid rgba(255,255,255,.14);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);border-radius:12px;padding:3px 12px',dlabel(d)));
+      box.appendChild(s);lastDay=k;lastM=null;
+    }
+    var grp=!!(lastM&&lastM.d&&d&&lastM.uid===m.uid&&(d-lastM.d)>=0&&(d-lastM.d)<300000);
+    box.appendChild(bubble(m,grp));
+    lastM={uid:m.uid,d:d};
+  }
+  function bubble(m,grp){
+    var mine=m.me, w=el('div','display:flex;flex-direction:column;align-items:'+(mine?'flex-end':'flex-start')+';margin:'+(grp?'2px':'8px')+' 0 2px');
+    var rad=grp?'16px':(mine?'16px 16px 4px 16px':'16px 16px 16px 4px');
+    var b=el('div','max-width:84%;padding:'+(grp?'6px 12px':'8px 12px')+';border-radius:'+rad+';background:'+(mine?'var(--gradient)':'var(--card)')+';color:'+(mine?'#fff':'var(--text)')+';border:1px solid '+(mine?'rgba(255,255,255,.18)':'var(--border)')+';box-shadow:0 2px 6px rgba(0,0,0,.22)');
+    if(!grp){
+      var h=el('div','display:flex;align-items:center;gap:7px;margin-bottom:5px;cursor:pointer');
+      h.appendChild(av(m.name,26,m.av,m.rg));
+      var nm=el('span','font-size:12px;font-weight:800',m.name);if(m.adm&&!mine)nm.style.color='var(--success)';h.appendChild(nm);
+      if(m.adm)h.appendChild(el('span','font-size:9px;font-weight:900;padding:1px 7px;border-radius:8px;background:var(--success);color:#fff','الإدارة'));
+      h.onclick=function(){prof(m.uid);};
+      b.appendChild(h);
+    }
+    b.appendChild(el('div','font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word',m.text));
+    var f=el('div','display:flex;gap:10px;align-items:center;margin-top:4px;font-size:10px;opacity:.8');
+    f.appendChild(el('span','',fmt(m.t)));
+    if(!mine){var r=el('a','cursor:pointer;text-decoration:underline','إبلاغ');r.onclick=function(){if(confirm('إبلاغ الإدارة عن هذه الرسالة؟'))post('/chat/report/'+m.id).then(function(j){say(j.ok?'تم إرسال البلاغ للإدارة':'تعذّر الإبلاغ',!!j.ok);});};f.appendChild(r);}
+    if(mine||ADMIN){var d2=el('a','cursor:pointer;text-decoration:underline','حذف');d2.onclick=function(){post('/chat/del/'+m.id).then(function(j){if(j.ok)w.remove();});};f.appendChild(d2);}
+    b.appendChild(f);w.appendChild(b);return w;
+  }
+  function poll(){
+    clearTimeout(tmr);
+    get('/chat/poll?room='+room+'&after='+last).then(function(j){
+      if(!j.ok){if(j.msg)say(j.msg,false);return;}
+      var box=$('chBox'), near=first||(box.scrollHeight-box.scrollTop-box.clientHeight<90);
+      j.msgs.forEach(function(m){addMsg(box,m);if(m.id>last)last=m.id;});
+      if(near&&j.msgs.length)box.scrollTop=box.scrollHeight;
+      first=false;
+    }).catch(function(){}).then(function(){tmr=setTimeout(poll,document.hidden?9000:3500);});
+  }
+  function enter(r,name){
+    room=r;last=0;first=true;lastM=null;lastDay='';$('chBox').innerHTML='';say('');
+    $('chHead').style.display=(r==='pub')?'none':'flex';$('chName').textContent=name||'';$('chName').style.cssText='cursor:pointer;text-decoration:underline';$('chName').onclick=function(){if(r!=='pub')prof(parseInt(r,10));};
+    fit();poll();
+  }
+  function show(v){
+    view=v;lockSet(v!=='list');
+    $('chList').style.display=(v==='list')?'block':'none';
+    $('chRoom').style.display=(v==='list')?'none':'block';
+    $('tPub').className='btn'+(v==='pub'?'':' btn-ghost');$('tDm').className='btn'+(v==='pub'?' btn-ghost':'');
+  }
+  function loadConvos(){
+    get('/chat/convos').then(function(j){
+      var box=$('chConvos');box.innerHTML='';var tot=0;
+      if(!j.ok||!j.convos.length){box.appendChild(el('div','text-align:center;color:var(--muted);font-size:13px;padding:14px','لا توجد محادثات بعد.'));}
+      else j.convos.forEach(function(c){
+        tot+=c.unread;
+        var r=el('div','padding:12px;background:var(--card);border:1px solid var(--border);border-radius:12px;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px');
+        var l=el('div','min-width:0');l.appendChild(el('b','',c.name));l.appendChild(el('div','font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:60vw',c.last));
+        var lw=el('div','display:flex;align-items:center;gap:10px;min-width:0');lw.appendChild(av(c.name,40,c.av,c.rg));lw.appendChild(l);r.appendChild(lw);if(c.unread)r.appendChild(el('span','background:#ef4444;color:#fff;border-radius:10px;padding:2px 8px;font-size:11px;font-weight:900',String(c.unread)));
+        r.onclick=function(){show('dm');enter(String(c.id),c.name);};box.appendChild(r);
+      });
+      $('dmN').textContent=tot?('('+tot+')'):'';
+    });
+  }
+  $('tPub').onclick=function(){show('pub');enter('pub','');};
+  $('tDm').onclick=function(){show('list');clearTimeout(tmr);loadConvos();};
+  $('chBack').onclick=function(){show('list');clearTimeout(tmr);loadConvos();};
+  var stk=0, stm=null;
+  function note(res,t){res.innerHTML='';res.appendChild(el('div','text-align:center;color:var(--muted);font-size:13px;padding:16px',t));}
+  function hl(box,name,q){
+    var i=q?name.toLowerCase().indexOf(q.toLowerCase()):-1;
+    if(i<0){box.textContent=name;return;}
+    box.appendChild(document.createTextNode(name.slice(0,i)));
+    box.appendChild(el('span','color:var(--primary2)',name.slice(i,i+q.length)));
+    box.appendChild(document.createTextNode(name.slice(i+q.length)));
+  }
+  function doSearch(){
+    var v=$('chFind').value.trim(), res=$('chRes'), cv=$('chConvos');
+    clearTimeout(stm);
+    if(!v){stk++;res.innerHTML='';res.style.display='none';cv.style.display='grid';return;}
+    cv.style.display='none';res.style.display='grid';
+    if(v.length<2){stk++;note(res,'اكتب حرفين على الأقل');return;}
+    var my=++stk;note(res,'جاري البحث...');
+    get('/chat/search?q='+encodeURIComponent(v)).then(function(j){
+      if(my!==stk)return;
+      if(!j.ok){note(res,j.msg||'تعذّر البحث');return;}
+      if(!j.users.length){note(res,'لا توجد نتائج');return;}
+      res.innerHTML='';
+      j.users.forEach(function(x){
+        var r=el('div','padding:10px 12px;background:var(--card);border:1px solid var(--border);border-radius:14px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px');
+        var l=el('div','display:flex;align-items:center;gap:10px;min-width:0');
+        l.appendChild(av(x.name,40,x.av,x.rg));
+        var t=el('div','min-width:0');var nm=el('b','word-break:break-word');hl(nm,x.name,v);t.appendChild(nm);
+        if(x.adm)t.appendChild(el('div','font-size:10px;font-weight:900;color:var(--success);margin-top:2px','الإدارة'));
+        l.appendChild(t);r.appendChild(l);
+        r.appendChild(el('span','font-size:12px;font-weight:800;padding:6px 12px;border-radius:12px;background:var(--gradient);color:#fff;flex-shrink:0','مراسلة'));
+        r.onclick=function(){$('chFind').value='';doSearch();say('');show('dm');enter(String(x.id),x.name);};
+        res.appendChild(r);
+      });
+    }).catch(function(){if(my===stk)note(res,'فشل الاتصال');});
+  }
+  $('chGo').onclick=doSearch;
+  $('chFind').addEventListener('input',function(){clearTimeout(stm);stm=setTimeout(doSearch,300);});
+  $('chFind').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();doSearch();}});
+  $('chBlk').onclick=function(){
+    if(room==='pub')return;
+    post('/chat/block/'+room).then(function(j){if(j.ok)say(j.blocked?'تم حظر المستخدم':'أُلغي الحظر',true);});
+  };
+  var sending=false;
+  function sync(){var b=$('chSend');if(b)b.className='chSendBtn'+(($('chIn').value.trim())?' on':'');}
+  function send(){
+    var i=$('chIn'), t=i.value.trim();if(!t||sending)return;
+    sending=true;
+    post('/chat/send',{room:room,text:t}).then(function(j){if(j.ok){i.value='';sync();say('');first=true;poll();try{i.focus();}catch(e){}}else say(j.msg||'تعذّر الإرسال',false);}).catch(function(){say('فشل الاتصال',false);}).then(function(){sending=false;});
+  }
+  $('chSend').onclick=send;
+  $('chSend').addEventListener('mousedown',function(e){e.preventDefault();});
+  $('chIn').addEventListener('input',sync);
+  var BGS=[['doodle','دودل','linear-gradient(160deg,#0e1326,#151b3d 55%,#0c1a2c)'],['aurora','شفق','linear-gradient(150deg,#1b1147,#3b1d7a 45%,#0e5a7a)'],['night','ليلي','#05060a'],['sunset','غروب','linear-gradient(160deg,#3a1244,#8a2a5c 50%,#c2552d)'],['forest','غابة','linear-gradient(160deg,#08201c,#0f4a3c 55%,#1c6b4a)'],['plain','سادة','var(--bg2)']];
+  function setBg(k){
+    var ok=false;BGS.forEach(function(x){if(x[0]===k)ok=true;});if(!ok)k='doodle';
+    $('chWrap').setAttribute('data-bg',k);
+    var sw=document.querySelectorAll('#chBgPop .chSw');for(var n=0;n<sw.length;n++){sw[n].className='chSw'+(sw[n].getAttribute('data-k')===k?' sel':'');}
+    try{localStorage.setItem('chBg',k);}catch(e){}
+  }
+  (function(){
+    var pop=$('chBgPop');
+    BGS.forEach(function(x){var b=el('button','background:'+x[2]);b.type='button';b.className='chSw';b.setAttribute('data-k',x[0]);b.setAttribute('aria-label',x[1]);b.title=x[1];b.onclick=function(e){e.stopPropagation();setBg(x[0]);pop.style.display='none';};pop.appendChild(b);});
+    $('chBgBtn').onclick=function(e){e.stopPropagation();pop.style.display=(pop.style.display==='flex')?'none':'flex';};
+    document.addEventListener('click',function(e){if(pop.style.display==='flex'&&!pop.contains(e.target))pop.style.display='none';});
+    var k='doodle';try{k=localStorage.getItem('chBg')||'doodle';}catch(e){}
+    setBg(k);
+  })();
+  (function(){
+    var sb=$('chDown'), bx=$('chBox');
+    bx.addEventListener('scroll',function(){sb.style.display=(bx.scrollHeight-bx.scrollTop-bx.clientHeight>180)?'flex':'none';});
+    sb.onclick=function(){if(bx.scrollTo)bx.scrollTo({top:bx.scrollHeight,behavior:'smooth'});else bx.scrollTop=bx.scrollHeight;};
+  })();
+  $('chIn').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();send();}});
+  function fit(){
+    var b=$('chBox'), rm=$('chRoom');
+    if(!b||!rm||rm.style.display==='none')return;
+    if(document.documentElement.classList.contains('chKb')){placeKb();b.scrollTop=b.scrollHeight;return;}
+    if(rm.style.top||rm.style.height){rm.style.top='';rm.style.height='';}
+    var vv=window.visualViewport, vh=vv?(vv.height+(vv.offsetTop||0)):window.innerHeight;
+    var nv=document.querySelector('.bottom-nav'), lim=vh;
+    if(nv&&nv.offsetHeight){var nt=nv.getBoundingClientRect().top;if(nt>0&&nt<lim)lim=nt;}
+    var top=b.getBoundingClientRect().top;
+    var bar=$('chBar'), msg=$('chMsg');
+    var rest=(bar?bar.offsetHeight+8:0)+(msg?msg.offsetHeight+4:0);
+    var near=(b.scrollHeight-b.scrollTop-b.clientHeight<90);
+    b.style.height=Math.max(120,Math.floor(lim-top-rest-8))+'px';
+    if(near)b.scrollTop=b.scrollHeight;
+  }
+  function lockSet(on){
+    var h=document.documentElement;
+    if(on){h.classList.add('chLock');window.scrollTo(0,0);}else{h.classList.remove('chLock');h.classList.remove('chKb');}
+    setTimeout(fit,0);
+  }
+  (function(){
+    var h=document.documentElement, i=$('chIn'), bt=null;
+    i.addEventListener('focus',function(){clearTimeout(bt);if(h.classList.contains('chLock')){h.classList.add('chKb');var m1=$('chMsg'),r1=$('chRoom');if(m1&&r1&&m1.parentNode!==r1)r1.appendChild(m1);window.scrollTo(0,0);fit();setTimeout(fit,50);setTimeout(fit,350);kbSeen=false;setTimeout(kbCheck,1300);}});
+    i.addEventListener('blur',function(){bt=setTimeout(function(){h.classList.remove('chKb');var m2=$('chMsg'),r2=$('chRoom');if(m2&&r2&&m2.parentNode===r2)r2.parentNode.insertBefore(m2,r2.nextSibling);setTimeout(fit,50);},150);});
+    function clean(){h.classList.remove('chLock');h.classList.remove('chKb');}
+    window.addEventListener('pagehide',clean);
+    var lk=setInterval(function(){if(!document.getElementById('chBox')){clearInterval(lk);clean();}},400);
+  })();
+  var H0=0, kbSeen=false;
+  function curH(){var vv=window.visualViewport;return vv?vv.height:window.innerHeight;}
+  function baseH(){var vv=window.visualViewport;return Math.max(window.innerHeight,vv?vv.height:0);}
+  H0=baseH();
+  function kbOpen(){return curH()<H0-120;}
+  function exitKb(blur){
+    var h=document.documentElement;
+    h.classList.remove('chKb');
+    var m2=$('chMsg'),r2=$('chRoom');if(m2&&r2&&m2.parentNode===r2)r2.parentNode.insertBefore(m2,r2.nextSibling);
+    if(blur){try{$('chIn').blur();}catch(e){}}
+    setTimeout(fit,50);
+  }
+  function kbCheck(){
+    var h=document.documentElement;
+    if(h.classList.contains('chKb')&&!kbOpen())exitKb(true);
+  }
+  function kbWatch(){
+    var h=document.documentElement, on=h.classList.contains('chKb');
+    if(!on&&!kbOpen()&&curH()>H0)H0=curH();
+    if(kbOpen()){
+      kbSeen=true;
+      if(!on&&h.classList.contains('chLock')&&document.activeElement===$('chIn')){
+        h.classList.add('chKb');var m1=$('chMsg'),r1=$('chRoom');if(m1&&r1&&m1.parentNode!==r1)r1.appendChild(m1);fit();
+      }
+    }else if(on&&kbSeen){kbSeen=false;exitKb(true);}
+  }
+  window.addEventListener('resize',kbWatch);
+  if(window.visualViewport)window.visualViewport.addEventListener('resize',kbWatch);
+  window.addEventListener('orientationchange',function(){H0=0;setTimeout(function(){H0=baseH();},600);});
+  function placeKb(){
+    var r=$('chRoom'), vv=window.visualViewport;
+    if(!r)return;
+    r.style.top=(vv?(vv.offsetTop||0):0)+'px';
+    r.style.height=Math.floor(vv?vv.height:window.innerHeight)+'px';
+  }
+  (function(){
+    var t=$('tPub');if(t&&t.parentNode)t.parentNode.classList.add('chTabs');
+    if(window.visualViewport)window.visualViewport.addEventListener('scroll',function(){if(document.documentElement.classList.contains('chKb'))placeKb();});
+  })();
+  window.addEventListener('resize',fit);
+  window.addEventListener('load',fit);
+  window.addEventListener('orientationchange',function(){setTimeout(fit,300);});
+  if(window.visualViewport)window.visualViewport.addEventListener('resize',fit);
+  if($('chNote'))$('chNote').addEventListener('toggle',fit);
+  show('pub');
+  if(OPEN>0){get('/chat/find?uid='+OPEN).then(function(j){if(j.ok){show('dm');enter(String(j.id),j.name);}else enter('pub','');});}
+  else enter('pub','');
+  get('/chat/convos').then(function(j){if(j.ok){var n=0;j.convos.forEach(function(c){n+=c.unread;});$('dmN').textContent=n?('('+n+')'):'';}});
+})();
+</script>"""
+
+
+@app.route("/chat")
+@login_required
+def chat_page():
+    _chat_ensure()
+    u = current_user()
+    if not _chat_on():
+        return page("chat", active="support", body='<div class="container"><div class="card" style="padding:24px;text-align:center">الدردشة متوقفة حالياً. للتواصل مع الإدارة استخدم <a href="/support">الدعم <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block;vertical-align:middle;flex-shrink:0"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V5M2 13v3M22 13v3M9 13v1M15 13v1M9 17h6"/><circle cx="12" cy="4" r="1"/></svg></a></div></div>')
+    try:
+        w = int(request.args.get("with", "0") or 0)
+    except Exception:
+        w = 0
+    body = _CHAT_PAGE.replace("__ME__", str(int(u["user_id"]))).replace("__ADMIN__", "1" if u["is_admin"] else "0").replace("__WITH__", str(w))
+    return page("chat", active="support", body=body)
+
+
+@app.route("/admin/user-chat", methods=["GET", "POST"])
+@admin_required
+def admin_user_chat():
+    _chat_ensure()
+    if request.method == "POST":
+        if not _chat_origin_ok():
+            abort(403)
+        act = request.form.get("action", "")
+        if act == "settings":
+            set_setting("CHAT_ENABLED", "1" if request.form.get("enabled") == "on" else "0")
+            set_setting("CHAT_LINKS", "1" if request.form.get("links") == "on" else "0")
+            flash("تم حفظ إعدادات الدردشة.", "success")
+        elif act == "del":
+            db().execute("UPDATE chat_messages SET deleted=1 WHERE id=?", (int(request.form.get("id", "0") or 0),))
+            db().commit()
+            flash("تم حذف الرسالة.", "success")
+        elif act in ("mute", "mute_user"):
+            ident = (request.form.get("uid") or "").strip()
+            r = db().execute("SELECT user_id, username FROM users WHERE user_id=? OR custom_id=? OR lower(username)=lower(?)", (int(ident) if ident.isdigit() else -1, ident, ident)).fetchone()
+            try:
+                hrs = max(1, min(int(request.form.get("hours", "24") or 24), 24 * 365))
+            except Exception:
+                hrs = 24
+            if r and not db().execute("SELECT is_admin FROM users WHERE user_id=?", (r["user_id"],)).fetchone()["is_admin"]:
+                db().execute("INSERT INTO chat_mutes(user_id, until, reason) VALUES(?, datetime('now', ?), ?) ON CONFLICT(user_id) DO UPDATE SET until=excluded.until, reason=excluded.reason", (r["user_id"], "+%d hours" % hrs, "admin"))
+                db().commit()
+                try:
+                    audit("chat_mute", "user=%s hours=%d" % (r["username"], hrs))
+                except Exception:
+                    pass
+                flash("تم كتم %s لمدة %d ساعة." % (r["username"], hrs), "success")
+            else:
+                flash("المستخدم غير موجود أو لا يمكن كتمه.", "error")
+        elif act == "unmute":
+            db().execute("DELETE FROM chat_mutes WHERE user_id=?", (int(request.form.get("uid", "0") or 0),))
+            db().commit()
+            flash("أُلغي الكتم.", "success")
+        return redirect(url_for("admin_user_chat"))
+    inp = "background:var(--bg2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:10px;font-family:inherit"
+
+    def rowhtml(r):
+        to = ("إلى " + esc(r["tname"])) if r["to_id"] is not None else "عامة"
+        return ('<div style="padding:10px;background:var(--bg2);border:1px solid var(--border);border-radius:12px;margin-bottom:8px">'
+                '<div style="font-size:12px;color:var(--muted)">#%d · <b>%s</b> · %s · بلاغات: %d · %s</div>'
+                '<div style="margin:6px 0;white-space:pre-wrap;word-break:break-word">%s</div>'
+                '<form method="POST" style="display:flex;gap:6px;flex-wrap:wrap"><input type="hidden" name="id" value="%d"><input type="hidden" name="uid" value="%d">'
+                '<button class="btn btn-sm" name="action" value="del">حذف</button>'
+                '<button class="btn btn-ghost btn-sm" name="action" value="mute">كتم المرسل 24 ساعة</button></form></div>'
+                % (r["id"], esc(r["sname"]), to, r["reports"], esc(r["created_at"]), esc(r["text"]), r["id"], r["sender_id"]))
+    q = ("SELECT m.id, m.sender_id, m.to_id, m.text, m.created_at, m.reports, s.username sname, t.username tname FROM chat_messages m "
+         "JOIN users s ON s.user_id=m.sender_id LEFT JOIN users t ON t.user_id=m.to_id WHERE m.deleted=0 ")
+    reported = "".join(rowhtml(r) for r in db().execute(q + "AND m.reports>0 ORDER BY m.reports DESC, m.id DESC LIMIT 40")) or '<div style="color:var(--muted)">لا توجد بلاغات.</div>'
+    recent = "".join(rowhtml(r) for r in db().execute(q + "AND m.to_id IS NULL ORDER BY m.id DESC LIMIT 40")) or '<div style="color:var(--muted)">لا توجد رسائل عامة.</div>'
+    mutes = "".join('<form method="POST" style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px"><span>%s حتى %s</span><input type="hidden" name="uid" value="%d"><button class="btn btn-ghost btn-sm" name="action" value="unmute">إلغاء الكتم</button></form>'
+                    % (esc(r["username"]), esc(r["until"]), r["user_id"]) for r in db().execute("SELECT c.user_id, c.until, u.username FROM chat_mutes c JOIN users u ON u.user_id=c.user_id WHERE c.until>datetime('now')")) or '<div style="color:var(--muted)">لا يوجد مكتومون.</div>'
+    on = _chat_on()
+    links = get_setting("CHAT_LINKS", "0") == "1"
+    body = ('<div class="container" style="max-width:760px"><div class="section-title">إدارة الدردشة</div>'
+            '<a href="/admin" class="btn btn-ghost btn-sm" style="margin-bottom:14px">رجوع</a>'
+            '<div class="card" style="padding:14px;margin-bottom:14px"><form method="POST" style="display:grid;gap:10px"><input type="hidden" name="action" value="settings">'
+            '<label><input type="checkbox" name="enabled"%s> تفعيل الدردشة بين المستخدمين</label>'
+            '<label><input type="checkbox" name="links"%s> السماح بالروابط (غير مفضّل: تُستعمل في الاحتيال)</label>'
+            '<button class="btn">حفظ</button></form></div>'
+            '<div class="card" style="padding:14px;margin-bottom:14px"><h3 style="margin-bottom:8px">كتم مستخدم</h3>'
+            '<form method="POST" style="display:flex;gap:8px;flex-wrap:wrap"><input type="hidden" name="action" value="mute_user">'
+            '<input name="uid" placeholder="آيدي أو اسم المستخدم" required style="flex:2;%s"><input name="hours" value="24" style="flex:1;width:70px;%s"><button class="btn">كتم (ساعات)</button></form>'
+            '<div style="margin-top:10px">%s</div></div>'
+            '<div class="card" style="padding:14px;margin-bottom:14px"><h3 style="margin-bottom:8px">الرسائل المُبلَّغ عنها</h3>%s</div>'
+            '<div class="card" style="padding:14px"><h3 style="margin-bottom:8px">آخر الرسائل العامة</h3>%s</div></div>'
+            % (" checked" if on else "", " checked" if links else "", inp, inp, mutes, reported, recent))
+    return page("admin_user_chat", body=body)
+# CHATSVG1
+# CHATPROF1
+# CHATPROF2
+# CHATRING1
+# CHATRING2
+# CHATRING_ALL_V2
+# CHAT_BG_V14
+# CHAT_LOCK_V15
+# CHAT_KB_V17
+# CHAT_KBEXIT_V18
+def _ring_rg_js(rg):
+    try:
+        if not rg:
+            return ""
+        c = _ring_custom_all().get(rg)
+        if c is not None:
+            if not c["enabled"]:
+                return ""
+            if c["img"]:
+                return "c:/static/rings/" + c["img"]
+            if c["svg"]:
+                return "c:/chat/ringsvg/" + rg
+            return ""
+        if rg in _ring_off():
+            return ""
+        return rg
+    except Exception:
+        return rg or ""
+
+
+@app.route("/chat/ringsvg/<key>")
+def chat_ringsvg(key):
+    c = _ring_custom_all().get(key)
+    if not c or not c["enabled"] or not c["svg"]:
+        return "", 404
+    resp = Response(c["svg"], mimetype="image/svg+xml")
+    resp.headers["Cache-Control"] = "public, max-age=300"
+    resp.headers["Content-Security-Policy"] = "default-src 'none'; img-src data:; style-src 'unsafe-inline'"
+    return resp
+
+
+# ===== END USER-CHAT =====
+
 
 if __name__ == "__main__":
     log.info("تشغيل السيرفر المحلي على المنفذ %s", PORT)
