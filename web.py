@@ -3312,10 +3312,51 @@ def my_delete_number(nid):
 # ============================================================
 # مراقبة الأكواد
 # ============================================================
+# MISC_V40
+_CL_STATE = {"t": 0.0}
+
+
+def _cl_ensure():
+    """يضمن جدول code_logs + تريغر يسجّل أي كود جديد في numbers.last_code (من أي مسار: عامل الخلفية، الأدمن، البوت)."""
+    now = time.time()
+    if now - _CL_STATE["t"] < 60:
+        return
+    _CL_STATE["t"] = now
+    con = db()
+    con.execute("CREATE TABLE IF NOT EXISTS code_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, number_id INTEGER, "
+                "phone TEXT, code TEXT, platform TEXT, created_at TEXT DEFAULT (datetime('now')))")
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='trg_code_log'").fetchone():
+        con.execute("CREATE TRIGGER trg_code_log AFTER UPDATE OF last_code ON numbers "
+                    "WHEN NEW.last_code IS NOT NULL AND NEW.last_code<>'' AND NEW.buyer_id IS NOT NULL AND IFNULL(OLD.last_code,'')<>NEW.last_code "
+                    "BEGIN INSERT INTO code_logs(user_id, number_id, phone, code, platform, created_at) "
+                    "SELECT NEW.buyer_id, NEW.id, NEW.phone, NEW.last_code, NEW.platform, datetime('now') "
+                    "WHERE NOT EXISTS (SELECT 1 FROM code_logs WHERE number_id=NEW.id AND code=NEW.last_code); END")
+    con.commit()
+    if get_setting("CODE_LOG_BACKFILL_V40", "") != "1":
+        con.execute("INSERT INTO code_logs(user_id, number_id, phone, code, platform, created_at) "
+                    "SELECT n.buyer_id, n.id, n.phone, n.last_code, n.platform, COALESCE(n.sold_at, datetime('now')) FROM numbers n "
+                    "WHERE n.last_code IS NOT NULL AND n.last_code<>'' AND n.buyer_id IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM code_logs c WHERE c.number_id=n.id AND c.code=n.last_code)")
+        con.commit()
+        set_setting("CODE_LOG_BACKFILL_V40", "1")
+
+
+@app.before_request
+def _cl_before():
+    try:
+        if request.path.startswith("/static/"):
+            return None
+        _cl_ensure()
+    except Exception:
+        log.exception("[CODEMON] ensure")
+    return None
+
+
 def log_code(user_id, number_id, phone, code, platform):
     try:
-        db().execute("INSERT INTO code_logs(user_id, number_id, phone, code, platform, created_at) VALUES(?,?,?,?,?,datetime('now'))",
-            (user_id, number_id, phone, code, platform))
+        db().execute("INSERT INTO code_logs(user_id, number_id, phone, code, platform, created_at) "
+                     "SELECT ?,?,?,?,?,datetime('now') WHERE NOT EXISTS (SELECT 1 FROM code_logs WHERE number_id=? AND code=?)",
+                     (user_id, number_id, phone, code, platform, number_id, code))
         db().commit()
     except Exception as e:
         print("[CODE-LOG] error: " + str(e))
@@ -3324,6 +3365,11 @@ def log_code(user_id, number_id, phone, code, platform):
 @app.route("/admin/code-monitor")
 @admin_required
 def admin_code_monitor():
+    _CL_STATE["t"] = 0.0
+    try:
+        _cl_ensure()
+    except Exception:
+        log.exception("[CODEMON] ensure")
     try:
         db().execute("""CREATE TABLE IF NOT EXISTS code_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -6659,7 +6705,7 @@ def page(name, active="", **ctx):
 
     _extra_head = (_auth_loader_html(name) if name in ("login", "register") else "") + (_trans_js() if _cur_lang() == "en" else "")
     try:
-        if is_admin(current_user()):
+        if is_admin(current_user()) and request.path.rstrip("/") == "/admin":
             _extra_head += _low_stock_banner()
     except Exception:
         pass
@@ -16220,10 +16266,18 @@ CREATE TABLE IF NOT EXISTS chat_reports(msg_id INTEGER NOT NULL, reporter_id INT
 
 
 # CHAT_FIX_V24
+# DB_HEAL_V39
 def _chat_ensure():
     """ينشئ جداول الدردشة ويكمّل أي أعمدة ناقصة (قواعد قديمة على الاستضافة). ما يرمي أخطاء."""
     if _CHAT_READY["ok"]:
-        return
+        # DB_HEAL_V39: تأكد إن الجداول لسه موجودة (ممكن تكون استعدت قاعدة قديمة والسيرفر شغّال)
+        try:
+            _have = set(r[0] for r in db().execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'chat_%'"))
+            if set(["chat_messages", "chat_blocks", "chat_mutes", "chat_rings", "chat_reports"]) <= _have:
+                return
+        except sqlite3.Error:
+            pass
+        _CHAT_READY["ok"] = False
     con = db()
 
     def _cols(tb):
@@ -16253,7 +16307,8 @@ def _chat_ensure():
             log.warning("[CHATFIX] rename %s", e)
     want = {
         "chat_messages": [("to_id", "INTEGER"), ("text", "TEXT DEFAULT ''"), ("created_at", "TEXT"), ("is_read", "INTEGER DEFAULT 0"),
-                          ("deleted", "INTEGER DEFAULT 0"), ("reports", "INTEGER DEFAULT 0")],
+                          ("deleted", "INTEGER DEFAULT 0"), ("reports", "INTEGER DEFAULT 0"),
+                          ("reply_to", "INTEGER"), ("img", "TEXT")],
         "chat_mutes": [("until", "TEXT"), ("reason", "TEXT DEFAULT ''")],
         "chat_rings": [("ring", "TEXT")],
     }
@@ -16341,6 +16396,40 @@ def _chat_send_check(u, text, to_id):
     return None
 
 
+# CHAT_PLUS_V41
+_CHAT_IMG_MAX = 2 * 1024 * 1024
+
+
+def _chat_save_img(data_url):
+    import base64
+    import uuid
+    m = re.match(r"^data:image/(jpeg|jpg|png|webp|gif);base64,([A-Za-z0-9+/=]+)$", re.sub(r"\s+", "", str(data_url or "")))
+    if not m:
+        return None, "صيغة الصورة غير مدعومة"
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+    except Exception:
+        return None, "الصورة تالفة"
+    if len(raw) > _CHAT_IMG_MAX:
+        return None, "الصورة أكبر من 2 ميغا"
+    if raw[:3] == b"\xff\xd8\xff":
+        ext = "jpg"
+    elif raw[:8] == b"\x89PNG\r\n\x1a\n":
+        ext = "png"
+    elif raw[:4] == b"GIF8":
+        ext = "gif"
+    elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        ext = "webp"
+    else:
+        return None, "الملف مو صورة"
+    d = os.path.join(app.static_folder, "chat")
+    os.makedirs(d, exist_ok=True)
+    fn = uuid.uuid4().hex + "." + ext
+    with open(os.path.join(d, fn), "wb") as f:
+        f.write(raw)
+    return fn, None
+
+
 @app.route("/chat/send", methods=["POST"])
 @login_required
 def chat_send():
@@ -16358,10 +16447,29 @@ def chat_send():
             to_id = int(room)
         except Exception:
             return jsonify(ok=False, msg="غرفة غير صحيحة")
-    err = _chat_send_check(u, text, to_id)
+    img_raw = d.get("img") or ""
+    err = _chat_send_check(u, text if (text or not img_raw) else "📷", to_id)
     if err:
         return jsonify(ok=False, msg=err)
-    db().execute("INSERT INTO chat_messages(sender_id, to_id, text) VALUES(?,?,?)", (u["user_id"], to_id, text))
+    img_fn = ""
+    if img_raw:
+        img_fn, ierr = _chat_save_img(img_raw)
+        if ierr:
+            return jsonify(ok=False, msg=ierr)
+    reply_to = None
+    try:
+        rid = int(d.get("reply") or 0)
+    except Exception:
+        rid = 0
+    if rid:
+        tm = db().execute("SELECT sender_id, to_id FROM chat_messages WHERE id=? AND deleted=0", (rid,)).fetchone()
+        if tm:
+            same = (tm["to_id"] is None and to_id is None) or (
+                to_id is not None and tm["to_id"] is not None and set([tm["sender_id"], tm["to_id"]]) == set([u["user_id"], to_id]))
+            if same:
+                reply_to = rid
+    db().execute("INSERT INTO chat_messages(sender_id, to_id, text, reply_to, img) VALUES(?,?,?,?,?)",
+                 (u["user_id"], to_id, text, reply_to, img_fn or None))
     db().commit()
     return jsonify(ok=True)
 
@@ -16378,7 +16486,7 @@ def chat_poll():
         after = int(request.args.get("after", "0") or 0)
     except Exception:
         after = 0
-    sel = "SELECT m.id, m.sender_id, m.text, m.created_at, us.username, us.is_admin, us.avatar FROM chat_messages m JOIN users us ON us.user_id=m.sender_id WHERE m.deleted=0 AND m.id>? "
+    sel = "SELECT m.id, m.sender_id, m.text, m.created_at, m.reply_to, m.img, m.is_read, us.username, us.is_admin, us.avatar FROM chat_messages m JOIN users us ON us.user_id=m.sender_id WHERE m.deleted=0 AND m.id>? "
     if room == "pub":
         rows = db().execute(sel + "AND m.to_id IS NULL AND m.sender_id NOT IN (SELECT blocked_id FROM chat_blocks WHERE user_id=?) ORDER BY m.id " + ("ASC" if after else "DESC") + " LIMIT 80", (after, u["user_id"])).fetchall()
     else:
@@ -16393,7 +16501,25 @@ def chat_poll():
     if not after:
         rows.reverse()
     rm = _chat_ring_map([r["sender_id"] for r in rows])
-    return jsonify(ok=True, msgs=[{"rg": _ring_rg_js(rm.get(r["sender_id"], "")), "id": r["id"], "name": r["username"], "uid": r["sender_id"], "av": (r["avatar"] or ""), "adm": bool(r["is_admin"]), "me": r["sender_id"] == u["user_id"], "text": r["text"], "t": r["created_at"]} for r in rows])
+    _rp = {}
+    try:
+        _ids = sorted(set(int(r["reply_to"]) for r in rows if r["reply_to"]))
+        if _ids:
+            for q in db().execute("SELECT m.id, m.text, m.img, m.deleted, us.username FROM chat_messages m JOIN users us ON us.user_id=m.sender_id WHERE m.id IN ("
+                                  + ",".join("?" * len(_ids)) + ")", _ids).fetchall():
+                _rp[q["id"]] = {"id": q["id"], "name": q["username"], "text": ("" if q["deleted"] else str(q["text"] or "")[:90]),
+                                "img": 1 if (q["img"] and not q["deleted"]) else 0, "del": 1 if q["deleted"] else 0}
+    except Exception:
+        log.exception("[CHAT] reply preview")
+    _rdmax = 0
+    if room != "pub":
+        try:
+            _rdmax = db().execute("SELECT COALESCE(MAX(id),0) FROM chat_messages WHERE sender_id=? AND to_id=? AND is_read=1 AND deleted=0",
+                                  (u["user_id"], int(room))).fetchone()[0]
+        except Exception:
+            log.exception("[CHAT] rdmax")
+    return jsonify(ok=True, msgs=[{"rg": _ring_rg_js(rm.get(r["sender_id"], "")), "id": r["id"], "name": r["username"], "uid": r["sender_id"], "av": (r["avatar"] or ""), "adm": bool(r["is_admin"]), "me": r["sender_id"] == u["user_id"], "text": r["text"], "t": r["created_at"], "img": (r["img"] or ""), "rd": 1 if r["is_read"] else 0,
+                                  "rep": (_rp.get(r["reply_to"]) if r["reply_to"] else None)} for r in rows], rd=_rdmax)
 
 
 @app.route("/chat/convos")
@@ -17313,8 +17439,8 @@ _CHAT_PAGE = """<div class="container" style="max-width:720px;padding:8px 10px 0
   <a href="/support" class="chSup" title="التواصل مع الدعم" style="position:absolute;right:22px;bottom:18px;z-index:5;filter:drop-shadow(0 2px 6px rgba(0,0,0,.45));direction:rtl;display:flex;flex-direction:column;align-items:center;gap:2px;text-decoration:none"><span style="width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--card);border:2px solid var(--primary);color:var(--primary)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V5M2 13v3M22 13v3M9 13v1M15 13v1M9 17h6"/><circle cx="12" cy="4" r="1"/></svg></span><span style="font-size:10px;font-weight:800;color:var(--text)">الدعم</span></a>
   </div>
   <style>.refresh-float-btn,.refresh-float-btn-force{display:none!important}@keyframes chSpin{to{transform:rotate(360deg)}}@keyframes chBotFloat{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}@keyframes chBotPulse{0%{box-shadow:0 0 0 0 rgba(120,120,255,.5)}70%{box-shadow:0 0 0 9px rgba(120,120,255,0)}100%{box-shadow:0 0 0 0 rgba(120,120,255,0)}}.chSup{animation:chBotFloat 2.6s ease-in-out infinite}.chSup span:first-child{animation:chBotPulse 2.6s ease-out infinite}.chRingSpin{animation:chSpin 4s linear infinite}@media(prefers-reduced-motion:reduce){.chSup,.chSup span:first-child,.chRingSpin{animation:none}}.chWrap{position:relative;border:1px solid var(--border);border-radius:16px;overflow:hidden;background:linear-gradient(160deg,#0e1326,#151b3d 55%,#0c1a2c)}.chWrap::before{content:"";position:absolute;top:0;right:0;bottom:0;left:0;z-index:0;pointer-events:none;background:#fff;opacity:.1;-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22260%22 height=%22260%22 viewBox=%220 0 260 260%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%221.5%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cg transform=%22translate(14 12) rotate(-12 12 12) scale(0.9)%22%3E%3Cpath d=%22M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(92 6) rotate(10 12 12) scale(0.8)%22%3E%3Cpath d=%22M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z%22/%3E%3C/g%3E%3Cg transform=%22translate(168 14) rotate(-8 12 12) scale(0.95)%22%3E%3Cpath d=%22M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(226 8) rotate(15 12 12) scale(0.9)%22%3E%3Cpath d=%22M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z%22/%3E%3C/g%3E%3Cg transform=%22translate(50 52) rotate(6 12 12) scale(1)%22%3E%3Cpath d=%22M18 10h-1.3A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z%22/%3E%3C/g%3E%3Cg transform=%22translate(128 56) rotate(-10 12 12) scale(0.95)%22%3E%3Cpath d=%22M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z%22/%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%224%22/%3E%3C/g%3E%3Cg transform=%22translate(200 62) rotate(12 12 12) scale(0.85)%22%3E%3Cpath d=%22M9 18V5l12-2v13%22/%3E%3Ccircle cx=%226%22 cy=%2218%22 r=%223%22/%3E%3Ccircle cx=%2218%22 cy=%2216%22 r=%223%22/%3E%3C/g%3E%3Cg transform=%22translate(8 98) rotate(8 12 12) scale(0.95)%22%3E%3Crect x=%223%22 y=%228%22 width=%2218%22 height=%224%22/%3E%3Crect x=%225%22 y=%2212%22 width=%2214%22 height=%229%22/%3E%3Cpath d=%22M12 8v13M12 8H7.5a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8zM12 8h4.5a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8z%22/%3E%3C/g%3E%3Cg transform=%22translate(84 102) rotate(-14 12 12) scale(0.9)%22%3E%3Cpath d=%22M13 2L3 14h9l-1 8 10-12h-9z%22/%3E%3C/g%3E%3Cg transform=%22translate(150 100) rotate(6 12 12) scale(0.85)%22%3E%3Cpath d=%22M18 8h1a4 4 0 0 1 0 8h-1M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4zM6 1v3M10 1v3M14 1v3%22/%3E%3C/g%3E%3Cg transform=%22translate(218 108) rotate(-6 12 12) scale(0.9)%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%2210%22/%3E%3Cpath d=%22M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01%22/%3E%3C/g%3E%3Cg transform=%22translate(40 148) rotate(10 12 12) scale(0.85)%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%224%22/%3E%3Cpath d=%22M12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4%22/%3E%3C/g%3E%3Cg transform=%22translate(112 150) rotate(14 12 12) scale(0.7)%22%3E%3Cpath d=%22M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(176 146) rotate(-10 12 12) scale(0.9)%22%3E%3Cpath d=%22M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z%22/%3E%3C/g%3E%3Cg transform=%22translate(238 152) rotate(12 12 12) scale(0.7)%22%3E%3Cpath d=%22M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(10 196) rotate(-18 12 12) scale(0.85)%22%3E%3Cpath d=%22M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z%22/%3E%3C/g%3E%3Cg transform=%22translate(70 198) rotate(-6 12 12) scale(0.9)%22%3E%3Cpath d=%22M18 10h-1.3A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z%22/%3E%3C/g%3E%3Cg transform=%22translate(142 196) rotate(10 12 12) scale(0.8)%22%3E%3Cpath d=%22M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z%22/%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%224%22/%3E%3C/g%3E%3Cg transform=%22translate(204 198) rotate(-12 12 12) scale(0.8)%22%3E%3Crect x=%223%22 y=%228%22 width=%2218%22 height=%224%22/%3E%3Crect x=%225%22 y=%2212%22 width=%2214%22 height=%229%22/%3E%3Cpath d=%22M12 8v13M12 8H7.5a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8zM12 8h4.5a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8z%22/%3E%3C/g%3E%3Cg transform=%22translate(250 206) rotate(8 12 12) scale(0.7)%22%3E%3Cpath d=%22M9 18V5l12-2v13%22/%3E%3Ccircle cx=%226%22 cy=%2218%22 r=%223%22/%3E%3Ccircle cx=%2218%22 cy=%2216%22 r=%223%22/%3E%3C/g%3E%3Ccircle cx=%2264%22 cy=%2216%22 r=%221.6%22/%3E%3Ccircle cx=%22120%22 cy=%2224%22 r=%221.6%22/%3E%3Ccircle cx=%22196%22 cy=%2236%22 r=%221.6%22/%3E%3Ccircle cx=%2228%22 cy=%2276%22 r=%221.6%22/%3E%3Ccircle cx=%22108%22 cy=%2280%22 r=%221.6%22/%3E%3Ccircle cx=%22176%22 cy=%2286%22 r=%221.6%22/%3E%3Ccircle cx=%22250%22 cy=%2286%22 r=%221.6%22/%3E%3Ccircle cx=%2260%22 cy=%22124%22 r=%221.6%22/%3E%3Ccircle cx=%22140%22 cy=%22128%22 r=%221.6%22/%3E%3Ccircle cx=%22204%22 cy=%22134%22 r=%221.6%22/%3E%3Ccircle cx=%2224%22 cy=%22176%22 r=%221.6%22/%3E%3Ccircle cx=%2296%22 cy=%22178%22 r=%221.6%22/%3E%3Ccircle cx=%22176%22 cy=%22178%22 r=%221.6%22/%3E%3Ccircle cx=%22240%22 cy=%22184%22 r=%221.6%22/%3E%3Ccircle cx=%2250%22 cy=%22236%22 r=%221.6%22/%3E%3Ccircle cx=%22120%22 cy=%22238%22 r=%221.6%22/%3E%3Ccircle cx=%22190%22 cy=%22240%22 r=%221.6%22/%3E%3Ccircle cx=%22236%22 cy=%22238%22 r=%221.6%22/%3E%3C/svg%3E");mask-image:url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22260%22 height=%22260%22 viewBox=%220 0 260 260%22 fill=%22none%22 stroke=%22%23000%22 stroke-width=%221.5%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22%3E%3Cg transform=%22translate(14 12) rotate(-12 12 12) scale(0.9)%22%3E%3Cpath d=%22M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(92 6) rotate(10 12 12) scale(0.8)%22%3E%3Cpath d=%22M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z%22/%3E%3C/g%3E%3Cg transform=%22translate(168 14) rotate(-8 12 12) scale(0.95)%22%3E%3Cpath d=%22M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(226 8) rotate(15 12 12) scale(0.9)%22%3E%3Cpath d=%22M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z%22/%3E%3C/g%3E%3Cg transform=%22translate(50 52) rotate(6 12 12) scale(1)%22%3E%3Cpath d=%22M18 10h-1.3A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z%22/%3E%3C/g%3E%3Cg transform=%22translate(128 56) rotate(-10 12 12) scale(0.95)%22%3E%3Cpath d=%22M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z%22/%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%224%22/%3E%3C/g%3E%3Cg transform=%22translate(200 62) rotate(12 12 12) scale(0.85)%22%3E%3Cpath d=%22M9 18V5l12-2v13%22/%3E%3Ccircle cx=%226%22 cy=%2218%22 r=%223%22/%3E%3Ccircle cx=%2218%22 cy=%2216%22 r=%223%22/%3E%3C/g%3E%3Cg transform=%22translate(8 98) rotate(8 12 12) scale(0.95)%22%3E%3Crect x=%223%22 y=%228%22 width=%2218%22 height=%224%22/%3E%3Crect x=%225%22 y=%2212%22 width=%2214%22 height=%229%22/%3E%3Cpath d=%22M12 8v13M12 8H7.5a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8zM12 8h4.5a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8z%22/%3E%3C/g%3E%3Cg transform=%22translate(84 102) rotate(-14 12 12) scale(0.9)%22%3E%3Cpath d=%22M13 2L3 14h9l-1 8 10-12h-9z%22/%3E%3C/g%3E%3Cg transform=%22translate(150 100) rotate(6 12 12) scale(0.85)%22%3E%3Cpath d=%22M18 8h1a4 4 0 0 1 0 8h-1M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4zM6 1v3M10 1v3M14 1v3%22/%3E%3C/g%3E%3Cg transform=%22translate(218 108) rotate(-6 12 12) scale(0.9)%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%2210%22/%3E%3Cpath d=%22M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01%22/%3E%3C/g%3E%3Cg transform=%22translate(40 148) rotate(10 12 12) scale(0.85)%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%224%22/%3E%3Cpath d=%22M12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4%22/%3E%3C/g%3E%3Cg transform=%22translate(112 150) rotate(14 12 12) scale(0.7)%22%3E%3Cpath d=%22M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1-1.1a5.5 5.5 0 0 0-7.8 7.8l1 1.1L12 21.2l7.8-7.7 1-1.1a5.5 5.5 0 0 0 0-7.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(176 146) rotate(-10 12 12) scale(0.9)%22%3E%3Cpath d=%22M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z%22/%3E%3C/g%3E%3Cg transform=%22translate(238 152) rotate(12 12 12) scale(0.7)%22%3E%3Cpath d=%22M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z%22/%3E%3C/g%3E%3Cg transform=%22translate(10 196) rotate(-18 12 12) scale(0.85)%22%3E%3Cpath d=%22M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z%22/%3E%3C/g%3E%3Cg transform=%22translate(70 198) rotate(-6 12 12) scale(0.9)%22%3E%3Cpath d=%22M18 10h-1.3A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z%22/%3E%3C/g%3E%3Cg transform=%22translate(142 196) rotate(10 12 12) scale(0.8)%22%3E%3Cpath d=%22M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z%22/%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%224%22/%3E%3C/g%3E%3Cg transform=%22translate(204 198) rotate(-12 12 12) scale(0.8)%22%3E%3Crect x=%223%22 y=%228%22 width=%2218%22 height=%224%22/%3E%3Crect x=%225%22 y=%2212%22 width=%2214%22 height=%229%22/%3E%3Cpath d=%22M12 8v13M12 8H7.5a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8zM12 8h4.5a2.5 2.5 0 0 0 0-5C13 3 12 8 12 8z%22/%3E%3C/g%3E%3Cg transform=%22translate(250 206) rotate(8 12 12) scale(0.7)%22%3E%3Cpath d=%22M9 18V5l12-2v13%22/%3E%3Ccircle cx=%226%22 cy=%2218%22 r=%223%22/%3E%3Ccircle cx=%2218%22 cy=%2216%22 r=%223%22/%3E%3C/g%3E%3Ccircle cx=%2264%22 cy=%2216%22 r=%221.6%22/%3E%3Ccircle cx=%22120%22 cy=%2224%22 r=%221.6%22/%3E%3Ccircle cx=%22196%22 cy=%2236%22 r=%221.6%22/%3E%3Ccircle cx=%2228%22 cy=%2276%22 r=%221.6%22/%3E%3Ccircle cx=%22108%22 cy=%2280%22 r=%221.6%22/%3E%3Ccircle cx=%22176%22 cy=%2286%22 r=%221.6%22/%3E%3Ccircle cx=%22250%22 cy=%2286%22 r=%221.6%22/%3E%3Ccircle cx=%2260%22 cy=%22124%22 r=%221.6%22/%3E%3Ccircle cx=%22140%22 cy=%22128%22 r=%221.6%22/%3E%3Ccircle cx=%22204%22 cy=%22134%22 r=%221.6%22/%3E%3Ccircle cx=%2224%22 cy=%22176%22 r=%221.6%22/%3E%3Ccircle cx=%2296%22 cy=%22178%22 r=%221.6%22/%3E%3Ccircle cx=%22176%22 cy=%22178%22 r=%221.6%22/%3E%3Ccircle cx=%22240%22 cy=%22184%22 r=%221.6%22/%3E%3Ccircle cx=%2250%22 cy=%22236%22 r=%221.6%22/%3E%3Ccircle cx=%22120%22 cy=%22238%22 r=%221.6%22/%3E%3Ccircle cx=%22190%22 cy=%22240%22 r=%221.6%22/%3E%3Ccircle cx=%22236%22 cy=%22238%22 r=%221.6%22/%3E%3C/svg%3E");-webkit-mask-size:260px 260px;mask-size:260px 260px}[data-theme="light"] .chWrap::before{background:#1e293b;opacity:.1}[data-theme="light"] .chWrap[data-bg="doodle"]{background:linear-gradient(160deg,#e6ecff,#f1e7ff 55%,#e2f3ff)}.chWrap[data-bg="aurora"]{background:linear-gradient(150deg,#1b1147,#3b1d7a 45%,#0e5a7a)}.chWrap[data-bg="night"]{background:#05060a}.chWrap[data-bg="sunset"]{background:linear-gradient(160deg,#3a1244,#8a2a5c 50%,#c2552d)}.chWrap[data-bg="forest"]{background:linear-gradient(160deg,#08201c,#0f4a3c 55%,#1c6b4a)}.chWrap[data-bg="plain"]{background:var(--bg2)}.chWrap[data-bg="plain"]::before{display:none}.chSendBtn{width:48px;height:48px;border-radius:50%;border:0;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:var(--gradient);color:#fff;box-shadow:0 4px 14px rgba(99,102,241,.45);opacity:.78;transition:transform .15s,opacity .2s;cursor:pointer;padding:0}.chSendBtn.on{opacity:1}.chSendBtn:active{transform:scale(.88)}.chSendBtn svg{transform:scaleX(-1)}html.chLock,html.chLock body{overflow:hidden;overscroll-behavior:none}html.chKb .bottom-nav,html.chKb #chNote,html.chKb #topNavWrap,html.chKb #pageHead{display:none!important}html.chLock body.mt-ready .container{animation:none!important;transform:none!important}html.chKb #chRoom{position:fixed;left:0;right:0;top:0;z-index:9000;display:flex!important;flex-direction:column;background:var(--bg);padding:6px 8px;box-sizing:border-box}html.chKb #chRoom .chWrap{flex:1 1 0;min-height:0}html.chKb #chBox{height:100%!important;min-height:0!important}html.chKb .chTabs{display:none!important}#chIn:focus{outline:none;border-color:var(--primary2)}.chSw{width:40px;height:40px;border-radius:50%;border:2px solid var(--border);cursor:pointer;padding:0}.chSw.sel{border-color:var(--primary2);box-shadow:0 0 0 2px var(--primary2)}</style>
-  <div id="chBar" style="display:flex;gap:8px;margin-top:8px;align-items:center">
-    <input id="chIn" maxlength="500" autocomplete="off" placeholder="اكتب رسالة..." style="flex:1;min-width:0;padding:13px 18px;background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:26px">
+  <div id="chBar" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;align-items:center"><div id="chExtra" style="flex-basis:100%;display:none"></div>
+    <div style="display:flex;gap:4px;flex-shrink:0"><button id="chEmo" type="button" aria-label="إيموجي" style="width:38px;height:38px;border-radius:50%;border:1px solid var(--border);background:var(--card);color:var(--muted);display:flex;align-items:center;justify-content:center;padding:0;cursor:pointer"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg></button><button id="chImg" type="button" aria-label="صورة" style="width:38px;height:38px;border-radius:50%;border:1px solid var(--border);background:var(--card);color:var(--muted);display:flex;align-items:center;justify-content:center;padding:0;cursor:pointer"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></button><input id="chFile" type="file" accept="image/*" style="display:none"></div><input id="chIn" maxlength="500" autocomplete="off" placeholder="اكتب رسالة..." style="flex:1;min-width:0;padding:13px 18px;background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:26px">
     <button id="chSend" type="button" class="chSendBtn" aria-label="إرسال"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg></button>
   </div>
 </div>
@@ -17421,25 +17547,27 @@ _CHAT_PAGE = """<div class="container" style="max-width:720px;padding:8px 10px 0
       h.onclick=function(){prof(m.uid);};
       b.appendChild(h);
     }
-    b.appendChild(el('div','font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word',m.text));
+    if(m.rep){var q=el('div','border-right:3px solid var(--primary2);background:rgba(0,0,0,.18);border-radius:8px;padding:4px 8px;margin-bottom:5px;font-size:12px;cursor:pointer');q.appendChild(el('div','font-weight:900;font-size:11px',m.rep.name));q.appendChild(el('div','white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:60vw',m.rep.del?'رسالة محذوفة':(m.rep.text||(m.rep.img?'صورة':''))));q.onclick=function(ev){ev.stopPropagation();jumpTo(m.rep.id);};b.appendChild(q);}
+    if(m.img){var im=document.createElement('img');im.alt='';im.loading='lazy';im.src='/static/chat/'+encodeURIComponent(m.img);im.style.cssText='display:block;max-width:100%;max-height:260px;border-radius:12px;margin:2px 0;cursor:pointer;object-fit:cover';im.onload=function(){var bx=$('chBox');if(bx&&bx.getAttribute('data-stick')==='1')bx.scrollTop=bx.scrollHeight;};im.onclick=function(ev){ev.stopPropagation();viewImg(im.src);};b.appendChild(im);}
+    if(m.text)b.appendChild(el('div','font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word',m.text));
     var f=el('div','display:flex;gap:10px;align-items:center;margin-top:4px;font-size:10px;opacity:.8');
     f.appendChild(el('span','',fmt(m.t)));
-    if(!mine){var r=el('a','cursor:pointer;text-decoration:underline','إبلاغ');r.onclick=function(){if(confirm('إبلاغ الإدارة عن هذه الرسالة؟'))post('/chat/report/'+m.id).then(function(j){say(j.ok?'تم إرسال البلاغ للإدارة':'تعذّر الإبلاغ',!!j.ok);});};f.appendChild(r);}
-    if(mine||ADMIN){var d2=el('a','cursor:pointer;text-decoration:underline','حذف');d2.onclick=function(){post('/chat/del/'+m.id).then(function(j){if(j.ok)w.remove();});};f.appendChild(d2);}
-    b.appendChild(f);w.appendChild(b);return w;
+    if(mine&&room!=='pub'){var tk=el('span','font-size:12px;font-weight:900;letter-spacing:-2px;'+(m.rd?'color:#38bdf8':'opacity:.7'),m.rd?'✓✓':'✓');tk.className='chTk';tk.setAttribute('data-mid',m.id);tk.setAttribute('data-rd',m.rd?'1':'0');f.appendChild(tk);}
+
+    b.appendChild(f);w.setAttribute('data-id',m.id);w.appendChild(b);attachGestures(w,b,m);return w;
   }
   function poll(){
     clearTimeout(tmr);
     get('/chat/poll?room='+room+'&after='+last).then(function(j){
       if(!j.ok){if(j.msg)say(j.msg,false);return;}
       var box=$('chBox'), near=first||(box.scrollHeight-box.scrollTop-box.clientHeight<90);
-      j.msgs.forEach(function(m){addMsg(box,m);if(m.id>last)last=m.id;});
-      if(near&&j.msgs.length)box.scrollTop=box.scrollHeight;
+      j.msgs.forEach(function(m){addMsg(box,m);if(m.id>last)last=m.id;});applyRd(j.rd||0);
+      if(near&&j.msgs.length){box.scrollTop=box.scrollHeight;box.setAttribute('data-stick','1');setTimeout(function(){box.removeAttribute('data-stick');},2500);}
       first=false;
     }).catch(function(){}).then(function(){tmr=setTimeout(poll,document.hidden?9000:3500);});
   }
   function enter(r,name){
-    room=r;last=0;first=true;lastM=null;lastDay='';$('chBox').innerHTML='';say('');
+    room=r;last=0;first=true;lastM=null;lastDay='';$('chBox').innerHTML='';say('');replyTo=null;pendImg='';emojiOn=false;drawExtra();
     $('chHead').style.display=(r==='pub')?'none':'flex';$('chName').textContent=name||'';$('chName').style.cssText='cursor:pointer;text-decoration:underline';$('chName').onclick=function(){if(r!=='pub')prof(parseInt(r,10));};
     fit();poll();
   }
@@ -17507,14 +17635,80 @@ _CHAT_PAGE = """<div class="container" style="max-width:720px;padding:8px 10px 0
     if(room==='pub')return;
     post('/chat/block/'+room).then(function(j){if(j.ok)say(j.blocked?'تم حظر المستخدم':'أُلغي الحظر',true);});
   };
+  var pendImg='', replyTo=null, emojiOn=false;
+  var EMO='😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 😉 😍 🥰 😘 😋 😛 😜 🤪 😎 🤩 🥳 😏 😒 😞 😔 😟 😕 🙁 😣 😖 😫 😩 🥺 😢 😭 😤 😠 😡 🤬 🤯 😳 🥵 🥶 😱 😨 😰 😥 😓 🤗 🤔 🤭 🤫 🙄 😬 😴 🤤 😷 🤒 🤕 🤢 🤮 🥴 😵 👍 👎 👌 ✌️ 🤞 🤟 🤘 🤙 👏 🙌 🙏 💪 👀 💔 ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 💯 🔥 ✨ ⭐ 🎉 🎁 💰 💸 📱 ✅ ❌ ⚠️ 🚀 👑 🌹 ☕ 🍕 🎵'.split(' ');
+  function insEmo(e){var i=$('chIn'),s0=i.selectionStart||0,e0=i.selectionEnd||0,v=i.value;if(v.length+e.length>500)return;i.value=v.slice(0,s0)+e+v.slice(e0);var p=s0+e.length;try{i.setSelectionRange(p,p);}catch(x){}sync();}
+  function emojiPanel(){var g=el('div','display:grid;grid-template-columns:repeat(8,1fr);gap:2px;max-height:170px;overflow-y:auto;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:6px;margin-bottom:6px');
+    EMO.forEach(function(e){var b2=el('button','border:0;background:none;font-size:22px;line-height:1.5;cursor:pointer;padding:0',e);b2.type='button';b2.addEventListener('mousedown',function(ev){ev.preventDefault();});b2.onclick=function(){insEmo(e);};g.appendChild(b2);});return g;}
+  function drawExtra(){
+    var x=$('chExtra');if(!x)return;x.innerHTML='';
+    if(replyTo){var rb=el('div','display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--border);border-right:3px solid var(--primary2);border-radius:12px;padding:6px 10px;margin-bottom:6px');var tx=el('div','flex:1;min-width:0');tx.appendChild(el('div','font-size:11px;font-weight:900;color:var(--primary2)','رد على '+replyTo.name));tx.appendChild(el('div','font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis',replyTo.text||'صورة'));rb.appendChild(tx);var rx=el('button','border:0;background:none;color:var(--muted);font-size:22px;cursor:pointer;padding:0 4px','×');rx.type='button';rx.onclick=function(){replyTo=null;drawExtra();};rb.appendChild(rx);x.appendChild(rb);}
+    if(pendImg){var pb=el('div','display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:6px 10px;margin-bottom:6px');var pi=document.createElement('img');pi.alt='';pi.src=pendImg;pi.style.cssText='width:44px;height:44px;border-radius:8px;object-fit:cover';pb.appendChild(pi);pb.appendChild(el('div','flex:1;font-size:12px;color:var(--muted)','صورة جاهزة للإرسال'));var px=el('button','border:0;background:none;color:var(--muted);font-size:22px;cursor:pointer;padding:0 4px','×');px.type='button';px.onclick=function(){clearPend();};pb.appendChild(px);x.appendChild(pb);}
+    if(emojiOn)x.appendChild(emojiPanel());
+    x.style.display=(replyTo||pendImg||emojiOn)?'block':'none';
+    if(typeof fit==='function')fit();
+  }
+  function clearPend(){pendImg='';var f=$('chFile');if(f)f.value='';drawExtra();sync();}
+  function pickImg(file){
+    if(!file)return;
+    if(!/^image/.test(file.type)){say('اختر صورة فقط',false);return;}
+    var rd=new FileReader();
+    rd.onload=function(){var im=new Image();
+      im.onload=function(){
+        var mx=1280,w=im.width,h=im.height,sc=Math.min(1,mx/Math.max(w,h));w=Math.max(1,Math.round(w*sc));h=Math.max(1,Math.round(h*sc));
+        var c=document.createElement('canvas');c.width=w;c.height=h;var cx=c.getContext('2d');cx.fillStyle='#fff';cx.fillRect(0,0,w,h);cx.drawImage(im,0,0,w,h);
+        var q=.85,u=c.toDataURL('image/jpeg',q);
+        while(u.length*0.75>1900000&&q>.35){q-=.1;u=c.toDataURL('image/jpeg',q);}
+        if(u.length*0.75>2000000){say('الصورة كبيرة، اختر صورة أصغر',false);return;}
+        pendImg=u;drawExtra();sync();say('');};
+      im.onerror=function(){say('تعذّر قراءة الصورة',false);};im.src=rd.result;};
+    rd.readAsDataURL(file);
+  }
+  function viewImg(src){var ov=el('div','position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.92);z-index:10002;display:flex;align-items:center;justify-content:center;padding:10px');var i2=document.createElement('img');i2.alt='';i2.src=src;i2.style.cssText='max-width:100%;max-height:100%;object-fit:contain;border-radius:8px';ov.appendChild(i2);ov.onclick=function(){ov.remove();};document.body.appendChild(ov);}
+  function copyTxt(t){
+    function ok(){say('تم النسخ',true);setTimeout(function(){say('');},1500);}
+    function fb(){var a=document.createElement('textarea');a.value=t;a.style.cssText='position:fixed;opacity:0;left:0;top:0';document.body.appendChild(a);a.focus();a.select();var g=false;try{g=document.execCommand('copy');}catch(e){}document.body.removeChild(a);if(g)ok();else say('تعذّر النسخ',false);}
+    if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(ok,fb);}else fb();
+  }
+  function setReply(m){replyTo={id:m.id,name:m.name,text:(m.text||'').slice(0,80)};drawExtra();try{$('chIn').focus();}catch(e){}}
+  function jumpTo(id){var ws=$('chBox').children;for(var k=0;k<ws.length;k++){if(ws[k].getAttribute('data-id')===String(id)){ws[k].scrollIntoView({block:'center'});ws[k].style.transition='background .3s';ws[k].style.background='rgba(99,102,241,.28)';(function(n){setTimeout(function(){n.style.background='';},1200);})(ws[k]);return;}}say('الرسالة الأصلية خارج المعروض',false);}
+  function applyRd(mx){var t=document.querySelectorAll('.chTk');for(var k=0;k<t.length;k++){var mid=+t[k].getAttribute('data-mid');if(mid<=mx&&t[k].getAttribute('data-rd')!=='1'){t[k].textContent='✓✓';t[k].style.color='#38bdf8';t[k].style.opacity='1';t[k].setAttribute('data-rd','1');}}}
+  function msgMenu(m,w){
+    var ov=el('div','position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:10001;display:flex;align-items:flex-end;justify-content:center');
+    var c=el('div','width:100%;max-width:420px;background:var(--card);border:1px solid var(--border);border-radius:20px 20px 0 0;padding:10px 10px 16px;display:grid;gap:6px');
+    function close(){ov.remove();}
+    function item(t,fn,danger){var b2=el('button','width:100%;padding:13px;border-radius:12px;border:0;background:var(--bg2);color:'+(danger?'var(--danger)':'var(--text)')+';font:800 14px Cairo,sans-serif;cursor:pointer;text-align:center',t);b2.type='button';b2.onclick=function(){close();fn();};c.appendChild(b2);}
+    item('رد',function(){setReply(m);});
+    if(m.text)item('نسخ',function(){copyTxt(m.text);});
+    if(!m.me)item('إبلاغ',function(){if(confirm('إبلاغ الإدارة عن هذه الرسالة؟'))post('/chat/report/'+m.id).then(function(j){say(j.ok?'تم إرسال البلاغ للإدارة':'تعذّر الإبلاغ',!!j.ok);});});
+    if(m.me||ADMIN)item('حذف',function(){post('/chat/del/'+m.id).then(function(j){if(j.ok)w.remove();});},true);
+    item('إلغاء',function(){});
+    ov.onclick=function(e){if(e.target===ov)close();};ov.appendChild(c);document.body.appendChild(ov);
+  }
+  function attachGestures(w,b,m){
+    b.style.webkitUserSelect='none';b.style.userSelect='none';b.style.webkitTouchCallout='none';b.style.touchAction='pan-y';
+    var sx=0,sy=0,dx=0,lp=null,sw=false,fired=false,dn=false;
+    function cancelLp(){if(lp){clearTimeout(lp);lp=null;}}
+    b.addEventListener('pointerdown',function(e){if(e.button&&e.button!==0)return;dn=true;sx=e.clientX;sy=e.clientY;dx=0;sw=false;fired=false;cancelLp();lp=setTimeout(function(){lp=null;if(!sw){fired=true;try{if(navigator.vibrate)navigator.vibrate(15);}catch(x){}msgMenu(m,w);}},450);});
+    b.addEventListener('pointermove',function(e){if(!dn)return;var mx=e.clientX-sx,my=e.clientY-sy;
+      if(!sw&&(Math.abs(mx)>8||Math.abs(my)>8)){cancelLp();if(Math.abs(mx)>Math.abs(my)*1.3){sw=true;try{b.setPointerCapture(e.pointerId);}catch(x){}}else{dn=false;return;}}
+      if(sw){dx=Math.max(-80,Math.min(80,mx));b.style.transition='none';b.style.transform='translateX('+dx+'px)';}});
+    function end(){cancelLp();if(sw){b.style.transition='transform .18s';b.style.transform='';if(Math.abs(dx)>=56)setReply(m);}dn=false;sw=false;}
+    b.addEventListener('pointerup',end);b.addEventListener('pointercancel',end);
+    b.addEventListener('contextmenu',function(e){e.preventDefault();cancelLp();if(!fired)msgMenu(m,w);fired=false;});
+  }
   var sending=false;
-  function sync(){var b=$('chSend');if(b)b.className='chSendBtn'+(($('chIn').value.trim())?' on':'');}
+  function sync(){var b=$('chSend');if(b)b.className='chSendBtn'+((($('chIn').value.trim())||pendImg)?' on':'');}
   function send(){
-    var i=$('chIn'), t=i.value.trim();if(!t||sending)return;
+    var i=$('chIn'), t=i.value.trim();if((!t&&!pendImg)||sending)return;
     sending=true;
-    post('/chat/send',{room:room,text:t}).then(function(j){if(j.ok){i.value='';sync();say('');first=true;poll();try{i.focus();}catch(e){}}else say(j.msg||'تعذّر الإرسال',false);}).catch(function(){say('فشل الاتصال',false);}).then(function(){sending=false;});
+    post('/chat/send',{room:room,text:t,reply:replyTo?replyTo.id:0,img:pendImg||''}).then(function(j){if(j.ok){i.value='';replyTo=null;clearPend();sync();say('');first=true;poll();try{i.focus();}catch(e){}}else say(j.msg||'تعذّر الإرسال',false);}).catch(function(){say('فشل الاتصال',false);}).then(function(){sending=false;});
   }
   $('chSend').onclick=send;
+  $('chEmo').addEventListener('mousedown',function(e){e.preventDefault();});
+  $('chEmo').onclick=function(){emojiOn=!emojiOn;drawExtra();};
+  $('chImg').onclick=function(){$('chFile').click();};
+  $('chFile').onchange=function(){pickImg(this.files&&this.files[0]);};
   $('chSend').addEventListener('mousedown',function(e){e.preventDefault();});
   $('chIn').addEventListener('input',sync);
   var BGS=[['doodle','دودل','linear-gradient(160deg,#0e1326,#151b3d 55%,#0c1a2c)'],['aurora','شفق','linear-gradient(150deg,#1b1147,#3b1d7a 45%,#0e5a7a)'],['night','ليلي','#05060a'],['sunset','غروب','linear-gradient(160deg,#3a1244,#8a2a5c 50%,#c2552d)'],['forest','غابة','linear-gradient(160deg,#08201c,#0f4a3c 55%,#1c6b4a)'],['plain','سادة','var(--bg2)']];
@@ -17947,6 +18141,12 @@ def _pn_key(it):
 
 
 def _pn_dm_table():
+    if _PN_DM_READY[0]:
+        try:
+            db().execute("SELECT 1 FROM pn_dismissed LIMIT 1")
+            return
+        except sqlite3.Error:
+            _PN_DM_READY[0] = False
     if not _PN_DM_READY[0]:
         db().execute("CREATE TABLE IF NOT EXISTS pn_dismissed(user_id INTEGER NOT NULL, ikey TEXT NOT NULL, "
                      "created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id, ikey))")
@@ -18081,8 +18281,7 @@ _PN_HTML = """<style>
 @keyframes pnPop{0%{transform:scale(.3);opacity:0}60%{transform:scale(1.15);opacity:1}100%{transform:scale(1)}}
 .pn-fab.ring{animation:pnPulse 1.4s ease-out 3}
 .pn-fab.ring svg{animation:pnRing 1s ease-in-out 3;transform-origin:50% 6%}
-html[data-pnalert='1'] #pnFab{display:flex!important}
-html[data-pnalert='1']:not([data-mtacc='1']) #pnFab{display:flex!important;animation:pnPop .35s ease-out}
+
 .pn-chip{flex:0 0 auto;padding:6px 13px;border-radius:14px;font-size:12px;font-weight:800;border:1px solid var(--border);background:var(--card);color:var(--muted);cursor:pointer;font-family:inherit}
 .pn-chip.on{background:var(--gradient,#6366f1);color:#fff;border-color:transparent}
 .pn-list{overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:8px;padding-bottom:6px}
