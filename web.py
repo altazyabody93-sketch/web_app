@@ -4418,17 +4418,18 @@ def _cr_body(uid, u, newpw=None):
     if tg:
         body += _cr_row("تيليجرام (آيدي)", tg)
     body += _cr_row("آيدي التحويل", cid, "var(--primary2)")
-    if rk:
-        body += _cr_row("مفتاح الاستعادة", rk)
     body += ('<div style="background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:14px">'
              '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">كلمة المرور</div>'
              '<div style="font-size:12px;line-height:1.8;color:var(--muted);margin-bottom:10px">'
              + ('كلمة المرور الحالية تظهر أعلاه.' if newpw else
-                'كلمة المرور الحالية محفوظة مشفّرة ولا يمكن عرضها لأي مستخدم. ولّد كلمة جديدة وتظهر هنا للنسخ، وتشتغل مع اسم المستخدم أو البريد.')
+                'كلمة المرور محفوظة مشفّرة ولا يمكن عرضها. اكتب كلمة مرور من اختيارك أو ولّد كلمة عشوائية، وتظهر هنا للنسخ وتعطيها للمستخدم.')
              + '</div>'
              '<form method="POST" action="/admin/user/' + str(int(uid)) + '/reset_pass">'
+             '<input name="pw" type="text" dir="ltr" autocomplete="off" placeholder="اكتب كلمة مرور بنفسك (6 أحرف فأكثر)" style="width:100%;box-sizing:border-box;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:8px;font-family:monospace">'
+             '<button type="submit" class="btn" style="width:100%;padding:12px;background:var(--primary2);color:#fff;font-size:14px;margin-bottom:8px" '
+             'onclick="if(this.form.pw.value.trim().length<6){this.form.pw.focus();return false;}return confirm(\'تعيين كلمة المرور هذي؟ القديمة بتتعطل.\');">تعيين كلمة المرور اللي كتبتها</button>'
              '<button type="submit" class="btn" style="width:100%;padding:12px;background:var(--warn);color:#fff;font-size:14px" '
-             'onclick="return confirm(\'توليد كلمة مرور جديدة؟ القديمة بتتعطل.\');">توليد كلمة مرور جديدة</button>'
+             'onclick="this.form.pw.value=\'\';return confirm(\'توليد كلمة مرور عشوائية؟ القديمة بتتعطل.\');">توليد كلمة مرور عشوائية</button>'
              '</form></div>'
              '<button type="button" class="btn crCopy" data-v="' + esc(allv) + '" style="width:100%;padding:12px;background:#10b981;color:#fff;font-size:14px;margin-bottom:10px">نسخ كل البيانات</button>'
              '<a href="/admin/users" class="btn btn-ghost" style="width:100%;padding:12px;text-align:center">رجوع</a>'
@@ -4452,6 +4453,7 @@ def admin_user_credentials(uid):
     return _cr_resp(_cr_body(uid, u))
 
 
+# PASS_SET_V51
 @app.route("/admin/user/<int:uid>/reset_pass", methods=["POST"])
 @admin_required
 def admin_user_reset_pass(uid):
@@ -4464,7 +4466,14 @@ def admin_user_reset_pass(uid):
         flash("المستخدم غير موجود", "error")
         return redirect(url_for("admin_users"))
     alpha = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
-    new_pass = "".join(secrets.choice(alpha) for _ in range(12))
+    custom = (request.form.get("pw") or "").strip()
+    if custom:
+        if not (6 <= len(custom) <= 64):
+            flash("كلمة المرور من 6 إلى 64 حرف", "error")
+            return _cr_resp(_cr_body(uid, u))
+        new_pass = custom
+    else:
+        new_pass = "".join(secrets.choice(alpha) for _ in range(12))
     db().execute("UPDATE users SET password_hash=? WHERE user_id=?", (generate_password_hash(new_pass), uid))
     db().commit()
     try:
@@ -16381,9 +16390,9 @@ def _chat_send_check(u, text, to_id):
         return "تم كتمك مؤقتاً من الدردشة."
     if not (1 <= len(text) <= 500):
         return "الرسالة من 1 إلى 500 حرف."
-    if db().execute("SELECT 1 FROM chat_messages WHERE sender_id=? AND created_at>datetime('now','-1 seconds')", (u["user_id"],)).fetchone():
+    if db().execute("SELECT COUNT(*) c FROM chat_messages WHERE sender_id=? AND created_at>datetime('now','-2 seconds')", (u["user_id"],)).fetchone()["c"] >= 4:
         return "أبطئ قليلاً."
-    if db().execute("SELECT COUNT(*) c FROM chat_messages WHERE sender_id=? AND created_at>datetime('now','-1 minutes')", (u["user_id"],)).fetchone()["c"] >= 12:
+    if db().execute("SELECT COUNT(*) c FROM chat_messages WHERE sender_id=? AND created_at>datetime('now','-1 minutes')", (u["user_id"],)).fetchone()["c"] >= 40:
         return "رسائل كثيرة بسرعة، انتظر دقيقة."
     if not u["is_admin"] and get_setting("CHAT_LINKS", "0") != "1" and _CHAT_URL.search(text):
         return "الروابط غير مسموحة في الدردشة."
@@ -16486,6 +16495,11 @@ def chat_poll():
         after = int(request.args.get("after", "0") or 0)
     except Exception:
         after = 0
+    if request.args.get("wait") == "1" and after:
+        try:
+            _chat_poll_wait(u["user_id"], room, after, int(request.args.get("rd", "0") or 0))
+        except Exception:
+            log.exception("[CHAT] poll wait")
     sel = "SELECT m.id, m.sender_id, m.text, m.created_at, m.reply_to, m.img, m.is_read, us.username, us.is_admin, us.avatar FROM chat_messages m JOIN users us ON us.user_id=m.sender_id WHERE m.deleted=0 AND m.id>? "
     if room == "pub":
         rows = db().execute(sel + "AND m.to_id IS NULL AND m.sender_id NOT IN (SELECT blocked_id FROM chat_blocks WHERE user_id=?) ORDER BY m.id " + ("ASC" if after else "DESC") + " LIMIT 80", (after, u["user_id"])).fetchall()
@@ -17556,16 +17570,27 @@ _CHAT_PAGE = """<div class="container" style="max-width:720px;padding:8px 10px 0
 
     b.appendChild(f);w.setAttribute('data-id',m.id);w.appendChild(b);attachGestures(w,b,m);return w;
   }
+  var pollTok=0, curRd=0, pollCtl=null;
   function poll(){
     clearTimeout(tmr);
-    get('/chat/poll?room='+room+'&after='+last).then(function(j){
-      if(!j.ok){if(j.msg)say(j.msg,false);return;}
-      var box=$('chBox'), near=first||(box.scrollHeight-box.scrollTop-box.clientHeight<90);
-      j.msgs.forEach(function(m){addMsg(box,m);if(m.id>last)last=m.id;});applyRd(j.rd||0);
-      if(near&&j.msgs.length){box.scrollTop=box.scrollHeight;box.setAttribute('data-stick','1');setTimeout(function(){box.removeAttribute('data-stick');},2500);}
-      first=false;
-    }).catch(function(){}).then(function(){tmr=setTimeout(poll,document.hidden?9000:3500);});
+    var my=++pollTok;
+    try{if(pollCtl)pollCtl.abort();}catch(e){}
+    pollCtl=(window.AbortController?new AbortController():null);
+    var lp=(last>0&&!document.hidden)?1:0;
+    fetch('/chat/poll?room='+room+'&after='+last+'&wait='+lp+'&rd='+curRd,{credentials:'same-origin',cache:'no-store',signal:pollCtl?pollCtl.signal:undefined}).then(function(r){return r.json();}).then(function(j){
+      if(my!==pollTok)return 0;
+      if(!j.ok){if(j.msg)say(j.msg,false);return 3;}
+      var box=$('chBox'), near=first||(box.scrollHeight-box.scrollTop-box.clientHeight<90), added=0;
+      j.msgs.forEach(function(m){if(m.id>last)last=m.id;if(box.querySelector('[data-id="'+m.id+'"]'))return;addMsg(box,m);added++;});
+      curRd=j.rd||0;applyRd(curRd);
+      if(near&&added){box.scrollTop=box.scrollHeight;box.setAttribute('data-stick','1');setTimeout(function(){box.removeAttribute('data-stick');},2500);}
+      first=false;return 1;
+    }).catch(function(){return my===pollTok?2:0;}).then(function(st){
+      if(my!==pollTok||!st)return;
+      tmr=setTimeout(poll,st===2?1500:(st===3?3500:(document.hidden?6000:(lp?40:900))));
+    });
   }
+  document.addEventListener('visibilitychange',function(){if(!document.hidden&&$('chBox')&&view!=='list')poll();});
   function enter(r,name){
     room=r;last=0;first=true;lastM=null;lastDay='';$('chBox').innerHTML='';say('');replyTo=null;pendImg='';emojiOn=false;drawExtra();
     $('chHead').style.display=(r==='pub')?'none':'flex';$('chName').textContent=name||'';$('chName').style.cssText='cursor:pointer;text-decoration:underline';$('chName').onclick=function(){if(r!=='pub')prof(parseInt(r,10));};
@@ -17697,14 +17722,28 @@ _CHAT_PAGE = """<div class="container" style="max-width:720px;padding:8px 10px 0
     b.addEventListener('pointerup',end);b.addEventListener('pointercancel',end);
     b.addEventListener('contextmenu',function(e){e.preventDefault();cancelLp();if(!fired)msgMenu(m,w);fired=false;});
   }
-  var sending=false;
+  var sendQ=[], sendBusy=false, tapAt=0;
   function sync(){var b=$('chSend');if(b)b.className='chSendBtn'+((($('chIn').value.trim())||pendImg)?' on':'');}
-  function send(){
-    var i=$('chIn'), t=i.value.trim();if((!t&&!pendImg)||sending)return;
-    sending=true;
-    post('/chat/send',{room:room,text:t,reply:replyTo?replyTo.id:0,img:pendImg||''}).then(function(j){if(j.ok){i.value='';replyTo=null;clearPend();sync();say('');first=true;poll();try{i.focus();}catch(e){}}else say(j.msg||'تعذّر الإرسال',false);}).catch(function(){say('فشل الاتصال',false);}).then(function(){sending=false;});
+  function flushQ(){
+    if(sendBusy||!sendQ.length)return;
+    sendBusy=true;var job=sendQ[0];
+    post('/chat/send',job.d).then(function(j){
+      if(j.ok){sendQ.shift();first=true;poll();}
+      else if(j.msg==='أبطئ قليلاً.'&&(job.tries=(job.tries||0)+1)<8){}
+      else{sendQ.shift();say(j.msg||'تعذّر الإرسال',false);var i2=$('chIn');if(job.d.text&&i2&&!i2.value){i2.value=job.d.text;sync();}}
+    }).catch(function(){job.tries=(job.tries||0)+1;if(job.tries>=4){sendQ.shift();say('فشل الاتصال',false);}}).then(function(){
+      sendBusy=false;if(sendQ.length)setTimeout(flushQ,sendQ[0].tries?350:0);
+    });
   }
-  $('chSend').onclick=send;
+  function send(){
+    var i=$('chIn'), t=i.value.trim();if(!t&&!pendImg)return;
+    sendQ.push({d:{room:room,text:t,reply:replyTo?replyTo.id:0,img:pendImg||''},tries:0});
+    i.value='';replyTo=null;clearPend();sync();say('');
+    try{i.focus();}catch(e){}
+    flushQ();
+  }
+  $('chSend').addEventListener('pointerdown',function(e){e.preventDefault();tapAt=Date.now();send();});
+  $('chSend').addEventListener('click',function(e){e.preventDefault();if(Date.now()-tapAt<700)return;send();});
   $('chEmo').addEventListener('mousedown',function(e){e.preventDefault();});
   $('chEmo').onclick=function(){emojiOn=!emojiOn;drawExtra();};
   $('chImg').onclick=function(){$('chFile').click();};
@@ -17937,6 +17976,77 @@ def chat_ringsvg(key):
     resp.headers["Cache-Control"] = "public, max-age=300"
     resp.headers["Content-Security-Policy"] = "default-src 'none'; img-src data:; style-src 'unsafe-inline'"
     return resp
+
+
+# CHAT_LIVE_V50: دردشة حية (انتظار ذكي للرسائل + إشعار بكل الصفحات + إرسال فوري)
+def _chat_poll_wait(uid, room, after, rd):
+    import time as _t
+    pid = None
+    if room != "pub":
+        try:
+            pid = int(room)
+        except Exception:
+            return
+    end = _t.time() + 9.0
+    while _t.time() < end:
+        if pid is None:
+            r = db().execute("SELECT 1 FROM chat_messages WHERE deleted=0 AND id>? AND to_id IS NULL AND sender_id NOT IN (SELECT blocked_id FROM chat_blocks WHERE user_id=?) LIMIT 1", (after, uid)).fetchone()
+        else:
+            r = db().execute("SELECT 1 FROM chat_messages WHERE deleted=0 AND id>? AND ((sender_id=? AND to_id=?) OR (sender_id=? AND to_id=?)) LIMIT 1", (after, uid, pid, pid, uid)).fetchone()
+            if not r:
+                cur = db().execute("SELECT COALESCE(MAX(id),0) FROM chat_messages WHERE sender_id=? AND to_id=? AND is_read=1 AND deleted=0", (uid, pid)).fetchone()[0]
+                if cur != rd:
+                    return
+        if r:
+            return
+        _t.sleep(0.25)
+
+
+@app.route("/chat/unread")
+@login_required
+def chat_unread_api():
+    _chat_ensure()
+    u = current_user()
+    if not _chat_on():
+        return jsonify(ok=True, n=0, id=0, name="", text="")
+    n = _chat_unread(u["user_id"])
+    r = None
+    if n:
+        r = db().execute("SELECT m.id, m.text, us.username FROM chat_messages m JOIN users us ON us.user_id=m.sender_id WHERE m.to_id=? AND m.is_read=0 AND m.deleted=0 ORDER BY m.id DESC LIMIT 1", (u["user_id"],)).fetchone()
+    resp = jsonify(ok=True, n=n, id=(r["id"] if r else 0), name=(r["username"] if r else ""),
+                   text=((str(r["text"] or "")[:80] or "صورة") if r else ""))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+_CHAT_LIVE_JS = """<script>(function(){if(window.__chLive)return;window.__chLive=1;
+var lastId=null,busy=false;
+function badge(n){var a=document.querySelector("a[href='/chat']");if(!a)return;var b=a.querySelector('[data-chb]');
+if(n>0){if(!b){b=document.createElement('span');b.setAttribute('data-chb','1');b.style.cssText='position:absolute;top:4px;right:25%;background:#ef4444;color:#fff;font-size:10px;font-weight:900;min-width:16px;height:16px;border-radius:10px;display:flex;align-items:center;justify-content:center;padding:0 4px';a.appendChild(b);}b.textContent=n>99?'99+':String(n);}else if(b&&b.parentNode){b.parentNode.removeChild(b);}}
+function toast(j){var t=document.getElementById('chLiveToast');if(t&&t.parentNode)t.parentNode.removeChild(t);t=document.createElement('a');t.id='chLiveToast';t.href='/chat';
+t.style.cssText='position:fixed;top:12px;left:12px;right:12px;z-index:2147482000;background:#1e1b4b;color:#fff;border:1px solid #6366f1;border-radius:14px;padding:10px 14px;text-decoration:none;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.4)';
+var nm=document.createElement('b');nm.textContent=j.name+': ';t.appendChild(nm);t.appendChild(document.createTextNode(j.text));document.body.appendChild(t);
+setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},4500);}
+function tick(){if(busy||document.hidden)return;busy=true;
+fetch('/chat/unread',{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+if(!j||!j.ok)return;badge(j.n);
+if(lastId!==null&&j.id>lastId&&j.n>0&&location.pathname.indexOf('/chat')!==0){toast(j);}
+lastId=j.id;}).catch(function(){}).then(function(){busy=false;});}
+setInterval(tick,3000);document.addEventListener('visibilitychange',function(){if(!document.hidden)tick();});tick();
+})();</script>"""
+
+_chatlive_prev_nav = _bottom_nav
+
+
+def _bottom_nav(u, active=""):
+    html = _chatlive_prev_nav(u, active)
+    try:
+        if u and _chat_on():
+            html = html.replace('<span style="position:absolute;top:4px;right:25%;background:#ef4444', '<span data-chb="1" style="position:absolute;top:4px;right:25%;background:#ef4444', 1)
+            html += _CHAT_LIVE_JS
+    except Exception:
+        log.exception("[CHAT] live js")
+    return html
 
 
 # ===== END USER-CHAT =====
