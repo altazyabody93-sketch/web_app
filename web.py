@@ -158,6 +158,15 @@ def _handle_unexpected_error(e):
         except Exception as retry_err:
             log.warning("[SMART] فشلت إعادة الطلب: %s", retry_err)
 
+    if request.path.startswith(("/chat/", "/notifs/", "/api/")) or "application/json" in (request.headers.get("Content-Type", "") + request.headers.get("Accept", "")):
+        jmsg = _ERR_MESSAGES.get(kind, _ERR_MESSAGES["other"])
+        try:
+            _ja = db().execute("SELECT is_admin FROM users WHERE user_id=?", (session.get("user_id"),)).fetchone()
+            if _ja and _ja["is_admin"]:
+                jmsg += " [" + type(e).__name__ + ": " + str(e)[:160] + "]"
+        except Exception:
+            pass
+        return jsonify(ok=False, msg=jmsg), 500
     retry = request.full_path or "/"
     title = "تم الإصلاح" if fixed else "حدث خطأ"
     detail = ""
@@ -4313,49 +4322,111 @@ def admin_settings():
 
 
 
+# CREDS_ALL_V34
+_CR_JS = """(function(){
+function ok(b){var o=b.getAttribute('data-o')||b.textContent;b.setAttribute('data-o',o);b.textContent='تم النسخ';setTimeout(function(){b.textContent=o;},1500);}
+function fb(t,b){var a=document.createElement('textarea');a.value=t;a.style.cssText='position:fixed;opacity:0;left:0;top:0';document.body.appendChild(a);a.focus();a.select();var good=false;try{good=document.execCommand('copy');}catch(e){}document.body.removeChild(a);if(good)ok(b);else{b.textContent='انسخه يدوياً';}}
+function cp(t,b){if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(function(){ok(b);},function(){fb(t,b);});}else{fb(t,b);}}
+document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('.crCopy'):null;if(!b)return;e.preventDefault();cp(b.getAttribute('data-v')||'',b);});
+})();"""
+
+
+def _cr_row(label, val, color="var(--text)", hl=False):
+    v = str(val)
+    bg = "rgba(16,185,129,.12)" if hl else "var(--bg2)"
+    bd = "#10b981" if hl else "var(--border)"
+    return ('<div style="background:' + bg + ';border:1px solid ' + bd + ';border-radius:12px;padding:14px;margin-bottom:12px">'
+            '<div style="font-size:12px;color:var(--muted);margin-bottom:6px">' + esc(label) + '</div>'
+            '<div style="display:flex;align-items:center;gap:10px">'
+            '<span dir="ltr" style="font-family:monospace;font-size:16px;color:' + color + ';flex:1;word-break:break-all;text-align:right">' + esc(v) + '</span>'
+            '<button type="button" class="btn btn-sm crCopy" data-v="' + esc(v) + '" style="padding:8px 14px;background:var(--primary2);color:#fff;font-size:12px">نسخ</button>'
+            '</div></div>')
+
+
+def _cr_body(uid, u, newpw=None):
+    keys = u.keys()
+    uname = str(u["username"] or "")
+    cid = str(u["custom_id"] or u["user_id"])
+    email = str(u["email"] or "") if "email" in keys else ""
+    tg = str(u["telegram_id"] or "") if "telegram_id" in keys else ""
+    rk = str(u["recovery_key"] or "") if "recovery_key" in keys else ""
+    site = request.host_url.rstrip("/")
+    lines = ["الموقع: " + site, "اسم المستخدم: " + uname]
+    if email:
+        lines.append("البريد: " + email)
+    if tg:
+        lines.append("تيليجرام: " + tg)
+    lines.append("آيدي التحويل: " + cid)
+    if newpw:
+        lines.append("كلمة المرور: " + newpw)
+    allv = "\n".join(lines)
+    body = ('<div class="container" style="max-width:500px;padding-top:20px">'
+            '<div class="section-title" style="text-align:center;margin-bottom:20px">بيانات الدخول</div>'
+            '<div class="card" style="padding:20px">')
+    if newpw:
+        body += ('<div style="font-size:13px;font-weight:800;color:#10b981;margin-bottom:10px">تم توليد كلمة مرور جديدة. انسخها الحين، ما بتظهر مرة ثانية.</div>'
+                 + _cr_row("كلمة المرور الجديدة", newpw, "#10b981", True))
+    body += _cr_row("اسم المستخدم", uname)
+    if email:
+        body += _cr_row("البريد الإلكتروني", email)
+    if tg:
+        body += _cr_row("تيليجرام (آيدي)", tg)
+    body += _cr_row("آيدي التحويل", cid, "var(--primary2)")
+    if rk:
+        body += _cr_row("مفتاح الاستعادة", rk)
+    body += ('<div style="background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:14px">'
+             '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">كلمة المرور</div>'
+             '<div style="font-size:12px;line-height:1.8;color:var(--muted);margin-bottom:10px">'
+             + ('كلمة المرور الحالية تظهر أعلاه.' if newpw else
+                'كلمة المرور الحالية محفوظة مشفّرة ولا يمكن عرضها لأي مستخدم. ولّد كلمة جديدة وتظهر هنا للنسخ، وتشتغل مع اسم المستخدم أو البريد.')
+             + '</div>'
+             '<form method="POST" action="/admin/user/' + str(int(uid)) + '/reset_pass">'
+             '<button type="submit" class="btn" style="width:100%;padding:12px;background:var(--warn);color:#fff;font-size:14px" '
+             'onclick="return confirm(\'توليد كلمة مرور جديدة؟ القديمة بتتعطل.\');">توليد كلمة مرور جديدة</button>'
+             '</form></div>'
+             '<button type="button" class="btn crCopy" data-v="' + esc(allv) + '" style="width:100%;padding:12px;background:#10b981;color:#fff;font-size:14px;margin-bottom:10px">نسخ كل البيانات</button>'
+             '<a href="/admin/users" class="btn btn-ghost" style="width:100%;padding:12px;text-align:center">رجوع</a>'
+             '</div></div><script>' + _CR_JS + '</script>')
+    return body
+
+
+def _cr_resp(body):
+    r = app.make_response(page("admin_creds", body=body))
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
 @app.route("/admin/user/<int:uid>/credentials")
 @admin_required
 def admin_user_credentials(uid):
-    user_data = db().execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
-    if not user_data:
+    u = db().execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
+    if not u:
         flash("المستخدم غير موجود", "error")
         return redirect(url_for("admin_users"))
-    body = (
-        '<div class="container" style="max-width:500px; padding-top:20px;">'
-        '<div class="section-title" style="text-align:center;margin-bottom:20px;">بيانات الدخول</div>'
-        '<div class="card" style="padding:20px;">'
-        '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:16px;">'
-        '<div style="font-size:12px;color:var(--muted);margin-bottom:6px;">اسم المستخدم</div>'
-        '<div style="display:flex;align-items:center;gap:10px;">'
-        '<span style="font-family:monospace;font-size:18px;color:var(--text);flex:1;">' + esc(user_data["username"]) + '</span>'
-        '<button onclick="copyText(\'' + esc(user_data["username"]) + '\', this)" class="btn btn-sm" style="padding:8px 12px;background:var(--primary2);color:#fff;font-size:12px;">نسخ</button>'
-        '</div></div>'
-        '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:16px;">'
-        '<div style="font-size:12px;color:var(--muted);margin-bottom:6px;">آيدي التحويل</div>'
-        '<div style="display:flex;align-items:center;gap:10px;">'
-        '<span style="font-family:monospace;font-size:18px;color:var(--primary2);flex:1;">' + str(user_data["custom_id"] or user_data["user_id"]) + '</span>'
-        '<button onclick="copyText(\'' + str(user_data["custom_id"] or user_data["user_id"]) + '\', this)" class="btn btn-sm" style="padding:8px 12px;background:var(--primary2);color:#fff;font-size:12px;">نسخ</button>'
-        '</div></div>'
-        '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:24px;">'
-        '<div style="font-size:12px;color:var(--muted);margin-bottom:10px;">كلمة المرور</div>'
-        '<form method="POST" action="/admin/user/' + str(uid) + '/reset_pass">'
-        '<button type="submit" class="btn" style="width:100%;padding:12px;background:var(--warn);color:#fff;font-size:14px;" onclick="return confirm(\'توليد باسورد جديدة؟\');">توليد كلمة مرور جديدة</button>'
-        '</form></div>'
-        '<a href="/admin/users" class="btn btn-ghost" style="width:100%;padding:12px;">رجوع</a>'
-        '</div></div>'
-    )
-    return page("admin_creds", body=body)
+    return _cr_resp(_cr_body(uid, u))
+
 
 @app.route("/admin/user/<int:uid>/reset_pass", methods=["POST"])
 @admin_required
 def admin_user_reset_pass(uid):
+    if not _chat_origin_ok():
+        return "طلب مرفوض", 403
     from werkzeug.security import generate_password_hash
-    import secrets, string
-    new_pass = ''.join(secrets.choice(string.ascii_letters + string.digits) for i in range(10))
+    import secrets
+    u = db().execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
+    if not u:
+        flash("المستخدم غير موجود", "error")
+        return redirect(url_for("admin_users"))
+    alpha = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    new_pass = "".join(secrets.choice(alpha) for _ in range(12))
     db().execute("UPDATE users SET password_hash=? WHERE user_id=?", (generate_password_hash(new_pass), uid))
     db().commit()
-    flash("تم توليد كلمة المرور: " + new_pass, "success")
-    return redirect(url_for("admin_user_credentials", uid=uid))
+    try:
+        audit("admin_reset_pass", "user_id=" + str(uid))
+    except Exception:
+        pass
+    return _cr_resp(_cr_body(uid, u, new_pass))
+
 
 @app.route("/admin/user/<int:uid>/delete", methods=["POST"])
 @admin_required
@@ -6572,6 +6643,7 @@ def _back_bar(href, label):
             % (href, ico("arrow-right", 16)))
 
 
+# TILES_LAST_V25
 def page(name, active="", **ctx):
     u = current_user()
     ticker_code = ""  # تعريف آمن لتجنب UnboundLocalError
@@ -8901,6 +8973,8 @@ def page(name, active="", **ctx):
             {tile("/admin/user-chat", "إدارة الدردشة", ico("users", 24), "var(--primary)")}
             {tile("/admin/bottom-nav", "القائمة السفلية", ico("list", 24), "var(--primary2)")}
             {tile("/admin/rings", "إطارات البروفايل", ico("star", 24), "var(--warn)")}
+            {tile("/admin/vault", "نسخة الحسابات", '<svg viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>', "var(--success)")}
+            {tile("/admin/app-update", "تحديث التطبيق", '<svg viewBox="0 0 24 24" fill="none" stroke="#6366f1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="8 17 12 21 16 17"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/></svg>', "var(--primary)")}
           </div>
         </div>'''
         body += _BACKUP_PROGRESS_BLOCK
@@ -15331,8 +15405,39 @@ _VX = {"last_attempt": 0, "uploaded_digest": "", "uploaded_at": "", "remote_n": 
 _VX_MAGIC = b"MVLT1"
 
 
-def _vx_secret():
+# VAULT_AUTOKEY_V35
+def _vx_env_key():
     return os.environ.get("MATARI_VAULT_KEY") or os.environ.get("MATARI_SECRET") or ""
+
+
+def _vx_auto_key():
+    try:
+        t, c = _vx_creds()
+        if t:
+            return "auto:" + _vh.sha256(("matari-vault|" + t).encode("utf-8")).hexdigest()
+    except Exception:
+        pass
+    return ""
+
+
+def _vx_secret():
+    return _vx_env_key() or _vx_auto_key()
+
+
+def _vx_secrets():
+    out = []
+    for k in (_vx_env_key(), _vx_auto_key()):
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def _vx_secret_label():
+    if _vx_env_key():
+        return "مضبوط (MATARI_VAULT_KEY)"
+    if _vx_auto_key():
+        return "تلقائي (من توكن البوت)"
+    return "غير متوفر: ما فيه توكن بوت"
 
 
 def _vx_keys(secret, salt):
@@ -15451,7 +15556,7 @@ def _vx_tick(force=False):
             return "same"
         secret = _vx_secret()
         if not secret:
-            _VX["note"] = "ما فيه مفتاح تشفير: اضبط MATARI_VAULT_KEY ثم أعد تشغيل السيرفر"
+            _VX["note"] = "ما فيه توكن بوت يُشتق منه المفتاح: اضبط BACKUP_BOT_TOKEN"
             return "nokey"
         token, chat = _vx_creds()
         if not token:
@@ -15490,7 +15595,7 @@ def _vx_tick(force=False):
 def _vx_restore_remote():
     secret = _vx_secret()
     if not secret:
-        return {"ok": False, "msg": "ما فيه مفتاح تشفير (MATARI_VAULT_KEY)"}
+        return {"ok": False, "msg": "ما فيه توكن بوت يُشتق منه المفتاح (BACKUP_BOT_TOKEN)"}
     token, chat = _vx_creds()
     if not token:
         return {"ok": False, "msg": "BACKUP_BOT_TOKEN / BACKUP_CHAT_ID غير مضبوطين"}
@@ -15498,7 +15603,12 @@ def _vx_restore_remote():
     if not lat:
         return {"ok": False, "msg": "ما لقيت نسخة مثبّتة في تيليجرام"}
     fi = _vx_tg(token, "getFile", {"file_id": lat["file_id"]})
-    plain = _vx_dec(_vx_download(token, fi["file_path"]), secret)
+    blob = _vx_download(token, fi["file_path"])
+    plain = None
+    for sc in _vx_secrets():
+        plain = _vx_dec(blob, sc)
+        if plain is not None:
+            break
     if plain is None:
         return {"ok": False, "msg": "فشل فك التشفير: المفتاح غلط أو الملف تالف"}
     path = os.path.join(_vault_dir(), "remote_restore.json")
@@ -15533,6 +15643,56 @@ def _vx_autorestore():
         log.warning("[VAULTX] %s", _VX["note"])
 
 
+# VAULT_ADMIN_V21
+def _vault_extra(d, token):
+    con = _vault_conn()
+    try:
+        dbn = con.execute("SELECT COUNT(*) FROM users WHERE is_admin=0").fetchone()[0]
+    finally:
+        con.close()
+    loc = _vault_n(d) if d else None
+    rem = _VX.get("remote_n")
+
+    def chip(t, col):
+        return ('<span style="display:inline-block;padding:6px 12px;border-radius:12px;font-size:12px;font-weight:800;margin:3px;background:'
+                + col + '22;color:' + col + ';border:1px solid ' + col + '55">' + esc(t) + '</span>')
+    if not _vx_secret():
+        st = ("ما فيه توكن بوت: لا يُرفع شي لتيليجرام", "#ef4444")
+    elif not token:
+        st = ("بوت تيليجرام غير مضبوط", "#ef4444")
+    elif loc is None or loc < dbn:
+        st = ("الخزنة المحلية ناقصة: اضغط حفظ محلي الآن", "#f59e0b")
+    else:
+        st = ("الخزنة سليمة", "#10b981")
+    chips = chip(st[0], st[1])
+    chips += chip("المستخدمون في الموقع: " + str(dbn), "#818cf8")
+    chips += chip("الخزنة المحلية: " + ("غير موجودة" if loc is None else str(loc)), "#ef4444" if loc is None else ("#10b981" if loc >= dbn else "#f59e0b"))
+    chips += chip("نسخة تيليجرام: " + ("—" if rem is None else str(rem)), "#8888aa" if rem is None else ("#10b981" if rem >= dbn else "#f59e0b"))
+    files = ""
+    try:
+        vd = _vault_dir()
+        for fn in sorted(os.listdir(vd), reverse=True)[:20]:
+            fp = os.path.join(vd, fn)
+            if os.path.isfile(fp):
+                sx = os.stat(fp)
+                files += ('<tr><td style="direction:ltr;text-align:left;font-size:12px">' + esc(fn) + '</td><td>' + str(round(sx.st_size / 1024.0, 1))
+                          + ' KB</td><td style="font-size:12px">' + time.strftime("%Y-%m-%d %H:%M", time.localtime(sx.st_mtime)) + '</td></tr>')
+    except Exception:
+        pass
+    out = ('<div class="card" style="padding:14px;margin-top:16px"><div style="font-weight:900;margin-bottom:8px">حالة الخزنة</div>' + chips + '</div>'
+           '<div class="card" style="padding:14px;margin-top:12px"><div style="font-weight:900;margin-bottom:10px">حفظ واستعادة محلية</div>'
+           '<div style="display:flex;gap:10px;flex-wrap:wrap">'
+           '<form method="post" onsubmit="return confirm(\'تحفظ الحسابات الآن في الخزنة المحلية؟ تُحفظ نسخة من القديمة قبل الكتابة.\')">'
+           '<input type="hidden" name="act" value="local_save"><button class="btn btn-primary">حفظ محلي الآن</button></form>'
+           '<form method="post" onsubmit="return confirm(\'تستعيد الحسابات الناقصة من الخزنة المحلية؟ ما يكتب فوق حسابات موجودة.\')">'
+           '<input type="hidden" name="act" value="local_restore"><button class="btn btn-ghost">استعادة من الملف المحلي</button></form></div></div>')
+    if files:
+        out += ('<div class="card" style="padding:14px;margin-top:12px"><div style="font-weight:900;margin-bottom:8px">ملفات الخزنة</div>'
+                '<div class="table-wrap"><table class="table">' + files + '</table></div>'
+                '<div style="font-size:12px;color:var(--muted);margin-top:10px;line-height:1.8">الملفات فيها كلمات مرور مشفّرة وأرصدة: لا تشاركها ولا ترفعها على GitHub.</div></div>')
+    return out
+
+
 @app.route("/admin/vault", methods=["GET", "POST"])
 @admin_required
 def admin_vault():
@@ -15552,6 +15712,23 @@ def admin_vault():
                     flash(r.get("msg", "فشلت الاستعادة"), "error")
             except Exception as e:
                 flash("خطأ: " + str(e)[:150], "error")
+        elif act == "local_save":
+            try:
+                r = _vault_snapshot(force=True)
+                audit("vault_local_save", str(r))
+                flash("تم الحفظ المحلي للحسابات.", "success")
+            except Exception as e:
+                flash("خطأ: " + str(e)[:150], "error")
+        elif act == "local_restore":
+            try:
+                r = _vault_restore()
+                audit("vault_local_restore", str(r)[:200])
+                if r.get("ok"):
+                    flash("تمت الاستعادة المحلية: أُضيف " + str(r.get("added")) + " حساب وتخطّى " + str(r.get("skipped")) + " موجود.", "success")
+                else:
+                    flash(r.get("msg", "فشلت الاستعادة"), "error")
+            except Exception as e:
+                flash("خطأ: " + str(e)[:150], "error")
         return redirect(url_for("admin_vault"))
     token, chat = _vx_creds()
     d = None
@@ -15561,7 +15738,7 @@ def admin_vault():
     except Exception:
         d = None
     rows = [
-        ("مفتاح التشفير", "مضبوط" if _vx_secret() else "غير مضبوط (MATARI_VAULT_KEY)"),
+        ("مفتاح التشفير", _vx_secret_label()),
         ("بوت ورفع تيليجرام", "جاهز" if token else "غير مضبوط (BACKUP_BOT_TOKEN / BACKUP_CHAT_ID)"),
         ("الخزنة المحلية", ("%d حساب، آخر حفظ %s" % (_vault_n(d), d.get("saved_at", ""))) if d else "لا يوجد"),
         ("آخر رفع لتيليجرام", _VX["uploaded_at"] or "لم يحدث بعد"),
@@ -15577,7 +15754,11 @@ def admin_vault():
             "<form method=\"post\"><input type=\"hidden\" name=\"act\" value=\"backup\"><button class=\"btn btn-primary\">رفع نسخة الآن</button></form>"
             "<form method=\"post\" onsubmit=\"return confirm('تستعيد الحسابات الناقصة من آخر نسخة في تيليجرام؟ ما يكتب فوق حسابات موجودة.')\">"
             "<input type=\"hidden\" name=\"act\" value=\"restore\"><button class=\"btn btn-ghost\">استعادة من تيليجرام</button></form></div>"
-            "<div style=\"font-size:12px;color:var(--muted);margin-top:14px;line-height:1.8\">النسخة مشفّرة بمفتاحك قبل ما تطلع من السيرفر. احفظ MATARI_VAULT_KEY في مكان آمن: بدونه ما ينفك التشفير.</div></div>")
+            "<div style=\"font-size:12px;color:var(--muted);margin-top:14px;line-height:1.8\">النسخة مشفّرة قبل ما تطلع من السيرفر، والمفتاح يتولّد تلقائياً من توكن البوت: ما تحتاج تضبط ولا تحفظ شي. لو ضبطت MATARI_VAULT_KEY يُستخدم بدله.</div></div>")
+    try:
+        body = body[:body.rfind("</div>")] + _vault_extra(d, token) + "</div>"
+    except Exception:
+        log.exception("[VAULT] extra")
     return page("admin_vault", body=body, active="")
 
 
@@ -15749,6 +15930,66 @@ CREATE TABLE IF NOT EXISTS chat_rings(user_id INTEGER PRIMARY KEY, ring TEXT NOT
 CREATE TABLE IF NOT EXISTS chat_reports(msg_id INTEGER NOT NULL, reporter_id INTEGER NOT NULL, PRIMARY KEY(msg_id, reporter_id));
 """)
     db().commit()
+    _CHAT_READY["ok"] = True
+
+
+# CHAT_FIX_V24
+def _chat_ensure():
+    """ينشئ جداول الدردشة ويكمّل أي أعمدة ناقصة (قواعد قديمة على الاستضافة). ما يرمي أخطاء."""
+    if _CHAT_READY["ok"]:
+        return
+    con = db()
+
+    def _cols(tb):
+        try:
+            return {r[1] for r in con.execute("PRAGMA table_info(" + tb + ")")}
+        except sqlite3.Error:
+            return set()
+    ddl = [
+        "CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id INTEGER NOT NULL, to_id INTEGER, "
+        "text TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), is_read INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, reports INTEGER DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS chat_blocks(user_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL, PRIMARY KEY(user_id, blocked_id))",
+        "CREATE TABLE IF NOT EXISTS chat_mutes(user_id INTEGER PRIMARY KEY, until TEXT NOT NULL, reason TEXT DEFAULT '')",
+        "CREATE TABLE IF NOT EXISTS chat_rings(user_id INTEGER PRIMARY KEY, ring TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS chat_reports(msg_id INTEGER NOT NULL, reporter_id INTEGER NOT NULL, PRIMARY KEY(msg_id, reporter_id))",
+    ]
+    for st in ddl:
+        try:
+            con.execute(st)
+        except sqlite3.Error as e:
+            log.warning("[CHATFIX] %s", e)
+    # جدول رسائل قديم جداً بدون sender_id: نحفظه باسم ثاني وننشئ جدول سليم
+    if "sender_id" not in _cols("chat_messages"):
+        try:
+            con.execute("ALTER TABLE chat_messages RENAME TO chat_messages_old_" + time.strftime("%Y%m%d%H%M%S"))
+            con.execute(ddl[0])
+        except sqlite3.Error as e:
+            log.warning("[CHATFIX] rename %s", e)
+    want = {
+        "chat_messages": [("to_id", "INTEGER"), ("text", "TEXT DEFAULT ''"), ("created_at", "TEXT"), ("is_read", "INTEGER DEFAULT 0"),
+                          ("deleted", "INTEGER DEFAULT 0"), ("reports", "INTEGER DEFAULT 0")],
+        "chat_mutes": [("until", "TEXT"), ("reason", "TEXT DEFAULT ''")],
+        "chat_rings": [("ring", "TEXT")],
+    }
+    for tb, cols in want.items():
+        have = _cols(tb)
+        for name, typ in cols:
+            if name not in have:
+                try:
+                    con.execute("ALTER TABLE " + tb + " ADD COLUMN " + name + " " + typ)
+                    log.warning("[CHATFIX] أضفت العمود %s.%s", tb, name)
+                except sqlite3.Error as e:
+                    log.warning("[CHATFIX] %s.%s: %s", tb, name, e)
+    for st in ("UPDATE chat_messages SET created_at=datetime('now') WHERE created_at IS NULL",
+               "UPDATE chat_messages SET deleted=0 WHERE deleted IS NULL",
+               "UPDATE chat_messages SET is_read=0 WHERE is_read IS NULL",
+               "UPDATE chat_messages SET reports=0 WHERE reports IS NULL",
+               "CREATE INDEX IF NOT EXISTS idx_chat_room ON chat_messages(to_id, id)"):
+        try:
+            con.execute(st)
+        except sqlite3.Error as e:
+            log.warning("[CHATFIX] %s", e)
+    con.commit()
     _CHAT_READY["ok"] = True
 
 
@@ -17328,6 +17569,902 @@ def speed_build():
     r = jsonify(b=BUILD_ID)
     r.headers["Cache-Control"] = "no-store"
     return r
+
+
+# PN_DEL_V38
+# PN_ALERT_V37
+# PN_UPGRADE_V36
+# USER_NOTIF_V22
+_pn_prev_btn = get_notif_btn
+_PN_CODE_RE = re.compile(r"\[/?[A-Za-z]+(?:=[^\]]*)?\]")
+
+
+def _pn_items(u):
+    uid = u["user_id"]
+    d = db()
+    out = []
+
+    def add(k, t, ti, tx, h="", tn="info", un=0):
+        out.append({"k": k, "t": str(t or "")[:19], "ti": ti, "tx": str(tx or "")[:400], "h": h, "tn": tn, "u": un})
+    try:
+        for r in d.execute("SELECT id, platform, country, phone, COALESCE(paid_price, price) AS p, sold_at FROM numbers "
+                           "WHERE buyer_id=? AND sold_at IS NOT NULL ORDER BY sold_at DESC LIMIT 30", (uid,)).fetchall():
+            add("buy", r["sold_at"], "شراء رقم", str(r["platform"]) + " · " + str(r["country"]) + " · " + str(r["phone"])
+                + " · $" + ("%.3f" % float(r["p"] or 0)), "/my/numbers", "success")
+    except Exception:
+        log.exception("[PN] numbers")
+    try:
+        smap = {"approved": ("تم قبوله", "success"), "pending": ("قيد المراجعة", "warn"), "rejected": ("مرفوض", "error")}
+        for r in d.execute("SELECT id, method, amount_usd, status, created_at, processed_at FROM deposits "
+                           "WHERE user_id=? ORDER BY id DESC LIMIT 30", (uid,)).fetchall():
+            lab, tn = smap.get(str(r["status"]), (str(r["status"]), "info"))
+            add("dep", r["processed_at"] or r["created_at"], "شحن رصيد · " + lab,
+                str(r["method"]) + " · $" + ("%.2f" % float(r["amount_usd"] or 0)), "", tn)
+    except Exception:
+        log.exception("[PN] deposits")
+    try:
+        for r in d.execute("SELECT t.id, t.from_id, t.to_id, t.amount, t.fee, t.created_at, uf.username AS fu, ut.username AS tu "
+                           "FROM transfers t LEFT JOIN users uf ON uf.user_id=t.from_id LEFT JOIN users ut ON ut.user_id=t.to_id "
+                           "WHERE t.from_id=? OR t.to_id=? ORDER BY t.id DESC LIMIT 30", (uid, uid)).fetchall():
+            sent = (r["from_id"] == uid)
+            who = ("إلى " + str(r["tu"] or "")) if sent else ("من " + str(r["fu"] or ""))
+            add("trf", r["created_at"], "تحويل مرسل" if sent else "تحويل مستلم", who + " · $" + ("%.3f" % float(r["amount"] or 0)),
+                "", "info" if sent else "success")
+    except Exception:
+        log.exception("[PN] transfers")
+    try:
+        for r in d.execute("SELECT tm.id, tm.ticket_id, tm.text, tm.is_read, tm.created_at, t.subject FROM ticket_messages tm "
+                           "JOIN tickets t ON t.id=tm.ticket_id WHERE t.user_id=? AND tm.sender='admin' ORDER BY tm.id DESC LIMIT 20", (uid,)).fetchall():
+            _tx = str(r["text"] or "").strip()
+            _bot = _tx.lower().startswith("[bot]")
+            if _bot:
+                _tx = _tx[5:].strip()
+            add("sup", r["created_at"], ("رد آلي · " if _bot else "رد من الدعم · ") + str(r["subject"] or "")[:40], _tx[:400],
+                "/support/ticket/" + str(int(r["ticket_id"])), "warn" if not r["is_read"] else "info", 0 if r["is_read"] else 1)
+    except Exception:
+        log.exception("[PN] tickets")
+    try:
+        for r in d.execute("SELECT amount, created_at FROM pending_balance WHERE user_id=? ORDER BY rowid DESC LIMIT 20", (uid,)).fetchall():
+            add("dep", r["created_at"], "رصيد معلّق", "$" + ("%.3f" % float(r["amount"] or 0)) + " · بانتظار التأكيد", "", "warn")
+    except Exception:
+        log.exception("[PN] pending")
+    try:
+        for r in d.execute("SELECT id, text, level, btn_url, created_at FROM announcements ORDER BY id DESC LIMIT 20").fetchall():
+            h = str(r["btn_url"] or "").strip()
+            if not ((h.startswith("/") and not h.startswith("//")) or h.lower().startswith(("http://", "https://"))):
+                h = ""
+            lv = str(r["level"] or "info")
+            add("adm", r["created_at"], "إشعار الإدارة", _PN_CODE_RE.sub("", str(r["text"] or "")), h,
+                lv if lv in ("success", "error", "warn") else "info")
+    except Exception:
+        log.exception("[PN] announcements")
+    for _it in out:
+        _it["id"] = _pn_key(_it)
+    try:
+        _dm = _pn_dismissed(uid)
+        if _dm:
+            out = [x for x in out if x["id"] not in _dm]
+    except Exception:
+        log.exception("[PN] dismissed")
+    out.sort(key=lambda x: x["t"], reverse=True)
+    return out[:90]
+
+
+_PN_DM_READY = [False]
+_PN_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _pn_key(it):
+    import hashlib
+    raw = str(it["k"]) + "|" + str(it["t"]) + "|" + str(it["ti"]) + "|" + str(it["tx"])
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _pn_dm_table():
+    if not _PN_DM_READY[0]:
+        db().execute("CREATE TABLE IF NOT EXISTS pn_dismissed(user_id INTEGER NOT NULL, ikey TEXT NOT NULL, "
+                     "created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id, ikey))")
+        db().commit()
+        _PN_DM_READY[0] = True
+
+
+def _pn_dismissed(uid):
+    _pn_dm_table()
+    return set(str(r[0]) for r in db().execute("SELECT ikey FROM pn_dismissed WHERE user_id=?", (uid,)).fetchall())
+
+
+@app.route("/notifs/dismiss", methods=["POST"])
+@login_required
+def pn_dismiss():
+    if not _chat_origin_ok():
+        return jsonify(ok=False), 403
+    u = current_user()
+    data = request.get_json(silent=True) or {}
+    ids = data.get("ids")
+    if not isinstance(ids, list):
+        return jsonify(ok=False), 400
+    good = []
+    for x in ids[:120]:
+        if isinstance(x, str) and _PN_ID_RE.match(x):
+            good.append(x)
+    try:
+        _pn_dm_table()
+        for k in good:
+            db().execute("INSERT OR IGNORE INTO pn_dismissed(user_id, ikey) VALUES(?,?)", (u["user_id"], k))
+        db().commit()
+    except Exception:
+        log.exception("[PN] dismiss")
+        return jsonify(ok=False), 500
+    r = jsonify(ok=True, n=len(good))
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+@app.route("/notifs/sup")
+@login_required
+def pn_sup():
+    u = current_user()
+    n = 0
+    try:
+        row = db().execute(
+            "SELECT COUNT(*) FROM ticket_messages tm JOIN tickets t ON t.id=tm.ticket_id "
+            "WHERE t.user_id=? AND tm.sender='admin' AND tm.is_read=0 "
+            "AND LOWER(SUBSTR(LTRIM(tm.text),1,5))<>'[bot]'", (u["user_id"],)).fetchone()
+        n = int(row[0] or 0)
+    except Exception:
+        log.exception("[PN] sup count")
+    r = jsonify(ok=True, n=n)
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+def _pn_upd_item(u):
+    if is_admin(u):
+        return None
+    cfg = _au_load()
+    if not cfg["enabled"] or cfg["code"] <= 0 or not _au_live(cfg):
+        return None
+    n, _ck = _au_detect()
+    if n is None:
+        if not re.search(r"; wv\)", request.headers.get("User-Agent", "")):
+            return None
+        n = 0
+    if cfg["code"] <= n:
+        return None
+    nm = str(cfg.get("name") or "").strip()
+    tx = str(cfg.get("notes") or "").strip()
+    return {"k": "upd", "t": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+            "ti": "تحديث جديد متوفر" + ((" · " + nm) if nm else ""),
+            "tx": tx[:400] or "حدّث التطبيق للاستفادة من آخر المميزات والإصلاحات.",
+            "h": "/app/download", "tn": "warn", "u": 1, "upd": cfg["code"],
+            "ext": 1 if (str(cfg["url"]).startswith(("http://", "https://")) and not cfg["file"]) else 0,
+            "force": 1 if (cfg["force"] or n < cfg["min"]) else 0}
+
+
+@app.route("/notifs/feed")
+@login_required
+def pn_feed():
+    u = current_user()
+    try:
+        bal = round(float(u["balance"] or 0), 3)
+    except Exception:
+        bal = 0
+    _its = _pn_items(u)
+    try:
+        _ui = _pn_upd_item(u)
+        if _ui:
+            _its.insert(0, _ui)
+    except Exception:
+        log.exception("[PN] upd item")
+    r = jsonify(ok=True, me=u["user_id"], bal=bal, items=_its)
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+_PN_HTML = """<style>
+.pn-fab{position:fixed;bottom:85px;left:20px;width:44px;height:44px;border-radius:50%;background:rgba(99,102,241,.18);border:1px solid rgba(99,102,241,.45);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);color:#818cf8;display:flex;align-items:center;justify-content:center;cursor:pointer;z-index:9998;box-shadow:0 4px 16px rgba(0,0,0,.35);transition:transform .15s;-webkit-tap-highlight-color:transparent}
+.pn-fab:active{transform:scale(.92)}
+.pn-badge{position:absolute;top:-5px;right:-5px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#ef4444;color:#fff;font:900 10px/18px Cairo,sans-serif;text-align:center;border:2px solid var(--bg);display:none;box-sizing:border-box}
+.pn-ov{position:fixed;inset:0;background:rgba(0,0,0,.62);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);z-index:99998;display:none;align-items:flex-end;justify-content:center}
+.pn-ov.on{display:flex}
+.pn-sheet{width:100%;max-width:560px;max-height:82vh;display:flex;flex-direction:column;background:var(--bg2,#12122a);border:1px solid var(--border);border-radius:22px 22px 0 0;padding:12px 14px 14px;box-sizing:border-box;animation:pnUp .25s cubic-bezier(.2,.8,.2,1)}
+@keyframes pnUp{from{transform:translateY(40px);opacity:0}to{transform:none;opacity:1}}
+.pn-grab{width:40px;height:4px;border-radius:2px;background:rgba(255,255,255,.2);margin:0 auto 10px}
+.pn-head{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+.pn-title{font-size:17px;font-weight:900;flex:1}
+.pn-bal{font-size:12px;font-weight:800;padding:5px 10px;border-radius:10px;background:rgba(16,185,129,.14);color:#10b981;border:1px solid rgba(16,185,129,.35)}
+.pn-cl{width:32px;height:32px;border-radius:50%;border:none;background:rgba(255,255,255,.1);color:inherit;font-size:20px;line-height:1;cursor:pointer}
+.pn-chips{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px;margin-bottom:4px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.pn-chips::-webkit-scrollbar{display:none}
+.pn-grab{position:relative}.pn-grab:before{content:'';position:absolute;left:-70px;right:-70px;top:-12px;bottom:-12px}
+.pn-day{font-size:11px;font-weight:900;color:var(--muted);margin:8px 4px 0;opacity:.85}
+.pn-x.cl{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.pn-more{font-size:11px;color:#818cf8;font-weight:800;margin-top:3px;cursor:pointer;display:inline-block}
+.pn-rf{font-size:17px}
+.pn-del{flex:0 0 auto;width:26px;height:26px;border-radius:50%;border:none;background:rgba(255,255,255,.07);color:var(--muted);font-size:17px;line-height:1;cursor:pointer;align-self:flex-start;padding:0}
+.pn-del:active{background:rgba(239,68,68,.35);color:#fff}
+.pn-tools{display:flex;justify-content:flex-start;margin:0 2px -2px}
+.pn-clr{border:none;background:none;color:var(--muted);font:800 11px Cairo,sans-serif;cursor:pointer;padding:4px 6px;border-radius:8px}
+.pn-clr.sure{background:rgba(239,68,68,.18);color:#ef4444}
+@keyframes mtSupPulse{0%{box-shadow:0 0 0 0 rgba(239,68,68,.7)}100%{box-shadow:0 0 0 12px rgba(239,68,68,0)}}
+.mt-supb{position:absolute;top:-6px;right:-8px;min-width:20px;height:20px;padding:0 5px;border-radius:10px;background:#ef4444;color:#fff;font:900 11px/16px Cairo,sans-serif;text-align:center;box-sizing:border-box;border:2px solid var(--bg,#0b0b1a);animation:mtSupPulse 1.6s ease-out infinite;z-index:6;pointer-events:none}
+.bottom-nav a[href*=support]{position:relative}
+.bottom-nav a[href*=support] .mt-supb{top:4px;right:calc(50% - 26px)}
+@keyframes pnRing{0%,100%{transform:rotate(0)}10%{transform:rotate(20deg)}20%{transform:rotate(-18deg)}30%{transform:rotate(14deg)}40%{transform:rotate(-11deg)}50%{transform:rotate(7deg)}60%{transform:rotate(-4deg)}72%{transform:rotate(0)}}
+@keyframes pnPulse{0%{box-shadow:0 0 0 0 rgba(239,68,68,.6)}100%{box-shadow:0 0 0 18px rgba(239,68,68,0)}}
+@keyframes pnPop{0%{transform:scale(.3);opacity:0}60%{transform:scale(1.15);opacity:1}100%{transform:scale(1)}}
+.pn-fab.ring{animation:pnPulse 1.4s ease-out 3}
+.pn-fab.ring svg{animation:pnRing 1s ease-in-out 3;transform-origin:50% 6%}
+html[data-pnalert='1'] #pnFab{display:flex!important}
+html[data-pnalert='1']:not([data-mtacc='1']) #pnFab{display:flex!important;animation:pnPop .35s ease-out}
+.pn-chip{flex:0 0 auto;padding:6px 13px;border-radius:14px;font-size:12px;font-weight:800;border:1px solid var(--border);background:var(--card);color:var(--muted);cursor:pointer;font-family:inherit}
+.pn-chip.on{background:var(--gradient,#6366f1);color:#fff;border-color:transparent}
+.pn-list{overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:8px;padding-bottom:6px}
+.pn-row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:14px;background:var(--card);border:1px solid var(--border)}
+.pn-row.new{border-color:rgba(99,102,241,.7);box-shadow:0 0 0 1px rgba(99,102,241,.25) inset}
+.pn-ic{flex:0 0 34px;width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center}
+.pn-bd{flex:1;min-width:0}
+.pn-t{font-size:13px;font-weight:900}
+.pn-x{font-size:12px;color:var(--muted);margin-top:2px;line-height:1.6;word-break:break-word;white-space:pre-wrap}
+.pn-d{font-size:10px;color:var(--muted);margin-top:4px;opacity:.8}
+.pn-empty{text-align:center;color:var(--muted);font-size:13px;padding:26px 10px}
+</style>
+<div class="pn-fab" id="pnFab" role="button" aria-label="إشعاراتي"><span class="pn-badge" id="pnBadge"></span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></div>
+<div class="pn-ov" id="pnOv"><div class="pn-sheet"><div class="pn-grab"></div>
+<div class="pn-head"><div class="pn-title">إشعاراتي</div><div class="pn-bal" id="pnBal" style="display:none"></div><button type="button" class="pn-cl pn-rf" id="pnRf" aria-label="تحديث">&#8635;</button><button type="button" class="pn-cl" id="pnClose" aria-label="إغلاق">&times;</button></div>
+<div class="pn-chips" id="pnChips"></div><div class="pn-list" id="pnList"></div></div></div>
+<script>(function(){
+if(window.__pnInit)return;window.__pnInit=1;
+var ME='__ME__',KEY='pn_seen_'+ME,data=null,flt='all',seen='',prev='',busy=false,lastLoad=0,isOpen=false;
+function g(i){return document.getElementById(i);}
+var ICONS={upd:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',buy:'<rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>',dep:'<path d="M21 12V7H5a2 2 0 0 1 0-4h14v4"/><path d="M3 5v14a2 2 0 0 0 2 2h16v-5"/><path d="M18 12a2 2 0 0 0 0 4h4v-4z"/>',trf:'<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',sup:'<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',adm:'<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>'};
+var COL={success:'#10b981',error:'#ef4444',warn:'#f59e0b',info:'#818cf8'};
+var CH=[['all','الكل'],['upd','تحديث'],['buy','شراء'],['dep','شحن'],['trf','تحويل'],['sup','الدعم'],['adm','الإدارة']];
+function lsGet(){try{return localStorage.getItem(KEY)||'';}catch(e){return '';}}
+function lsSet(v){try{localStorage.setItem(KEY,v);}catch(e){}}
+function ago(t){if(!t)return '';var d=new Date(String(t).replace(' ','T')+'Z');if(isNaN(d.getTime()))return t;var s=Math.floor((Date.now()-d.getTime())/1000);if(s<60)return 'الآن';var m=Math.floor(s/60);if(m<60)return 'قبل '+m+' دقيقة';var h=Math.floor(m/60);if(h<24)return 'قبل '+h+' ساعة';var dd=Math.floor(h/24);if(dd<30)return 'قبل '+dd+' يوم';return d.toLocaleDateString('ar');}
+var dinged=false;
+function delItems(list){if(!list||!list.length||!data)return;var ids=[];
+  list.forEach(function(x){if(x.upd){try{localStorage.setItem('mtUpdDone'+x.upd,'1');}catch(e){}document.cookie='mtUpdDone'+x.upd+'=1;path=/;max-age=31536000';}else if(x.id){ids.push(x.id);}});
+  var drop={};list.forEach(function(x){drop[x.id||('u'+x.upd)]=1;});
+  var backup=data.items.slice();
+  data.items=data.items.filter(function(x){return !drop[x.id||('u'+x.upd)];});
+  if(flt!=='all'&&!data.items.some(function(i){return i.k===flt;}))flt='all';
+  badge();chips();render();
+  if(!ids.length)return;
+  fetch('/notifs/dismiss',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:ids})}).then(function(r){return r.json();}).then(function(j){if(!j||!j.ok)throw 0;}).catch(function(){data.items=backup;badge();chips();render();});}
+var supPrev=-1;
+function supBadge(n){var els=document.querySelectorAll('.chSup,.bottom-nav a[href*=support]');
+  for(var k=0;k<els.length;k++){var el=els[k],b=el.querySelector('.mt-supb');
+    if(n>0){if(!b){b=document.createElement('span');b.className='mt-supb';el.appendChild(b);}b.textContent=n>9?'9+':String(n);if(supPrev>=0&&n>supPrev){b.style.animation='none';void b.offsetWidth;b.style.animation='';}}
+    else if(b){el.removeChild(b);}}
+  if(supPrev>=0&&n>supPrev){try{if(navigator.vibrate)navigator.vibrate([40,30,40]);}catch(e){}}supPrev=n;}
+function supPoll(){if(document.hidden)return;fetch('/notifs/sup',{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json();}).then(function(j){if(j&&j.ok)supBadge(j.n);}).catch(function(){});}
+function updDone(c){try{if(localStorage.getItem('mtUpdDone'+c))return true;}catch(e){}return document.cookie.indexOf('mtUpdDone'+c+'=')>=0;}
+function updGo(i){try{localStorage.setItem('mtUpdDone'+i.upd,'1');}catch(e){}document.cookie='mtUpdDone'+i.upd+'=1;path=/;max-age=31536000';
+  if(data){data.items=data.items.filter(function(x){return !x.upd;});}badge();render();
+  if(i.ext){var w=null;try{w=window.open('/app/download','_blank');}catch(e){}if(!w)location.href='/app/download';}else{location.href='/app/download';}}
+function unreadN(){var n=0;if(data)data.items.forEach(function(i){if(i.u||(i.t&&i.t>seen))n++;});return n;}
+function sessGet(){var a=false;try{a=sessionStorage.getItem('pnDing_'+ME)==='1';}catch(e){}return a||document.cookie.indexOf('pnDing_'+ME+'=1')>=0;}
+function sessSet(){try{sessionStorage.setItem('pnDing_'+ME,'1');}catch(e){}document.cookie='pnDing_'+ME+'=1;path=/';}
+function ding(){try{var AC=window.AudioContext||window.webkitAudioContext;if(!AC)return false;var c=window.__pnAC||(window.__pnAC=new AC());
+  if(c.state==='suspended'){try{c.resume();}catch(e){}}if(c.state!=='running')return false;
+  var t=c.currentTime,P=[[1046,.32,1.5],[2093,.16,1.0],[3136,.08,.6],[4186,.04,.35]];
+  P.forEach(function(p){var o=c.createOscillator(),g2=c.createGain();o.type='sine';o.frequency.value=p[0];g2.gain.setValueAtTime(0,t);g2.gain.linearRampToValueAtTime(p[1],t+.006);g2.gain.exponentialRampToValueAtTime(.0001,t+p[2]);o.connect(g2);g2.connect(c.destination);o.start(t);o.stop(t+p[2]+.05);});
+  return true;}catch(e){return false;}}
+function alertNow(){var f=g('pnFab');if(!f)return;var h=document.documentElement;h.setAttribute('data-pnalert','1');
+  f.classList.remove('ring');void f.offsetWidth;f.classList.add('ring');
+  setTimeout(function(){f.classList.remove('ring');h.removeAttribute('data-pnalert');},4600);
+  try{if(navigator.vibrate)navigator.vibrate([70,50,70]);}catch(e){}
+  if(!ding()){var fn=function(){['touchstart','pointerdown','click'].forEach(function(n){document.removeEventListener(n,fn,true);});ding();};['touchstart','pointerdown','click'].forEach(function(n){document.addEventListener(n,fn,true);});}}
+function okUrl(h){return !!h&&((h.charAt(0)==='/'&&h.charAt(1)!=='/')||/^https?:/i.test(h));}
+function maxT(){var m='';if(data)data.items.forEach(function(i){if(i.t>m)m=i.t;});return m;}
+function badge(){var b=g('pnBadge');if(!b)return;var n=0;if(data)data.items.forEach(function(i){if(i.u||(i.t&&i.t>seen))n++;});if(n>0){b.textContent=n>9?'9+':String(n);b.style.display='block';}else{b.style.display='none';}}
+function dayLbl(t){var d=new Date(String(t||'').replace(' ','T')+'Z');if(isNaN(d.getTime()))return 'أقدم';var n=new Date(),a=new Date(n.getFullYear(),n.getMonth(),n.getDate()).getTime(),b=new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime(),df=Math.round((a-b)/86400000);return df<=0?'اليوم':df===1?'أمس':'أقدم';}
+function chips(){var c=g('pnChips');c.textContent='';CH.forEach(function(x){if(x[0]!=='all'&&data&&!data.items.some(function(i){return i.k===x[0];}))return;var b=document.createElement('button');b.type='button';b.className='pn-chip'+(flt===x[0]?' on':'');b.textContent=x[1];b.onclick=function(){flt=x[0];chips();render();};c.appendChild(b);});}
+function render(){
+  var box=g('pnList');box.textContent='';
+  if(!data){var e0=document.createElement('div');e0.className='pn-empty';e0.textContent='جاري التحميل...';box.appendChild(e0);return;}
+  var arr=data.items.filter(function(i){return flt==='all'||i.k===flt;});
+  if(!arr.length){var e=document.createElement('div');e.className='pn-empty';e.textContent='لا توجد إشعارات هنا بعد';box.appendChild(e);return;}
+  var lastDay='';
+  if(arr.length){var tl=document.createElement('div');tl.className='pn-tools';var cb=document.createElement('button');cb.type='button';cb.className='pn-clr';var cbT=flt==='all'?'مسح الكل':'مسح هذا القسم';cb.textContent=cbT;
+    cb.onclick=function(){if(cb.getAttribute('data-c')!=='1'){cb.setAttribute('data-c','1');cb.textContent='اضغط مرة ثانية للتأكيد';cb.className='pn-clr sure';setTimeout(function(){cb.setAttribute('data-c','');cb.className='pn-clr';cb.textContent=cbT;},3000);}else{delItems(arr.filter(function(x){return !(x.upd&&x.force);}));}};
+    tl.appendChild(cb);box.appendChild(tl);}
+  arr.forEach(function(i){
+    var dl=dayLbl(i.t);if(dl!==lastDay){lastDay=dl;var dh=document.createElement('div');dh.className='pn-day';dh.textContent=dl;box.appendChild(dh);}
+    var col=COL[i.tn]||COL.info;
+    var row=document.createElement('div');row.className='pn-row'+((i.u||(i.t&&i.t>prev))?' new':'');
+    var ic=document.createElement('div');ic.className='pn-ic';ic.style.color=col;ic.style.background=col+'22';
+    ic.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">'+(ICONS[i.k]||ICONS.adm)+'</svg>';
+    var bd=document.createElement('div');bd.className='pn-bd';
+    var t1=document.createElement('div');t1.className='pn-t';t1.textContent=i.ti;
+    var t2=document.createElement('div');t2.className='pn-x';t2.textContent=i.tx;var more=null;
+    if(i.tx&&i.tx.length>110){t2.className='pn-x cl';more=document.createElement('div');more.className='pn-more';more.textContent='المزيد';more.onclick=function(ev){ev.stopPropagation();var c=t2.className.indexOf('cl')>=0;t2.className=c?'pn-x':'pn-x cl';more.textContent=c?'أقل':'المزيد';};}
+    var t3=document.createElement('div');t3.className='pn-d';t3.textContent=ago(i.t);
+    bd.appendChild(t1);if(i.tx)bd.appendChild(t2);if(more)bd.appendChild(more);bd.appendChild(t3);if(i.upd){var ub=document.createElement('div');ub.style.cssText='display:inline-block;background:#f59e0b;color:#1a1a1a;padding:6px 14px;border-radius:10px;font-size:12px;font-weight:900;margin-top:8px';ub.textContent='تحديث الآن';bd.appendChild(ub);}
+    row.appendChild(ic);row.appendChild(bd);
+    if(!(i.upd&&i.force)){var dl2=document.createElement('button');dl2.type='button';dl2.className='pn-del';dl2.setAttribute('aria-label','حذف');dl2.innerHTML='&times;';dl2.onclick=function(ev){ev.stopPropagation();delItems([i]);};row.appendChild(dl2);}
+    if(i.upd){row.style.cursor='pointer';row.onclick=function(){updGo(i);};}else if(okUrl(i.h)){row.style.cursor='pointer';row.onclick=function(){location.href=i.h;};}
+    box.appendChild(row);
+  });
+}
+function markSeen(){if(!data)return;var m=maxT();if(m>seen){seen=m;lsSet(seen);}badge();}
+function load(force){
+  if(busy||(!force&&Date.now()-lastLoad<15000))return;busy=true;
+  fetch('/notifs/feed',{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json();}).then(function(j){
+    busy=false;lastLoad=Date.now();if(!j||!j.ok)return;data=j;data.items=data.items.filter(function(x){return !(x.upd&&updDone(x.upd));});
+    seen=lsGet();if(!seen){seen=maxT()||'0';lsSet(seen);}
+    var bl=g('pnBal');if(bl){bl.textContent='الرصيد: $'+j.bal;bl.style.display='block';}
+    badge();if(isOpen){chips();render();setTimeout(markSeen,900);}if(!dinged&&!isOpen&&unreadN()>0&&!sessGet()){dinged=true;sessSet();alertNow();}
+  }).catch(function(){busy=false;if(isOpen&&!data){var b=g('pnList');b.textContent='';var e=document.createElement('div');e.className='pn-empty';e.textContent='تعذّر التحميل، حاول مرة ثانية';b.appendChild(e);}});
+}
+function openSheet(){isOpen=true;prev=seen;flt='all';g('pnOv').className='pn-ov on';document.documentElement.style.overflow='hidden';chips();render();load(true);if(data)setTimeout(markSeen,900);}
+function closeSheet(){isOpen=false;g('pnOv').className='pn-ov';document.documentElement.style.overflow='';}
+g('pnFab').onclick=openSheet;g('pnClose').onclick=closeSheet;
+var rf=g('pnRf');if(rf)rf.onclick=function(){rf.style.opacity='.4';load(true);setTimeout(function(){rf.style.opacity='1';},700);};
+(function(){var sh=document.querySelector('.pn-sheet'),y0=0,dy=0,on=false;if(!sh)return;
+function st(e){y0=e.touches[0].clientY;dy=0;on=true;sh.style.animation='none';sh.style.transition='none';}
+function mv(e){if(!on)return;dy=e.touches[0].clientY-y0;if(dy<0)dy=0;sh.style.transform='translateY('+dy+'px)';}
+function en(){if(!on)return;on=false;sh.style.transition='transform .2s';var close=dy>90;sh.style.transform='';if(close)closeSheet();setTimeout(function(){sh.style.transition='';sh.style.animation='';},230);}
+[document.querySelector('.pn-grab'),document.querySelector('.pn-head')].forEach(function(el){if(!el)return;el.addEventListener('touchstart',st,{passive:true});el.addEventListener('touchmove',mv,{passive:true});el.addEventListener('touchend',en);});})();
+g('pnOv').addEventListener('click',function(e){if(e.target===this)closeSheet();});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&isOpen)closeSheet();});
+document.addEventListener('visibilitychange',function(){if(!document.hidden)load(false);});
+setInterval(function(){if(!document.hidden&&!isOpen)load(true);},120000);
+setTimeout(function(){load(true);},1200);
+setTimeout(supPoll,800);setTimeout(supPoll,3500);setInterval(supPoll,25000);
+setInterval(function(){if(supPrev>0)supBadge(supPrev);},2000);
+document.addEventListener('visibilitychange',function(){if(!document.hidden)supPoll();});
+})();</script>"""
+
+
+def get_notif_btn():
+    try:
+        u = current_user()
+    except Exception:
+        u = None
+    if not u:
+        return _pn_prev_btn()
+    try:
+        return _PN_HTML.replace("__ME__", str(int(u["user_id"])))
+    except Exception:
+        return _pn_prev_btn()
+
+
+# APP_UPDATE_V23
+import json as _au_json, zipfile as _au_zip
+
+_AU_KEY = "APP_UPDATE_CFG"
+_AU_DEFAULT = {"enabled": 0, "code": 0, "name": "", "url": "", "notes": "", "force": 0, "min": 0,
+               "every": 12, "publish": "", "size": "", "downloads": 0, "file": ""}
+_AU_NAME_RE = re.compile(r"^[0-9A-Za-z._\- ]{1,20}$")
+_AU_URL_RE = re.compile(r"^https?://[^\s<>\"']{4,480}$")
+_AU_PUB_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})")
+_AU_FILE_RE = re.compile(r"^matari-\d{1,9}\.apk$")
+_AU_MAX = 95 * 1024 * 1024
+
+
+def _au_int(v, lo, hi, dflt):
+    try:
+        x = int(str(v).strip())
+    except Exception:
+        return dflt
+    return x if lo <= x <= hi else dflt
+
+
+def _au_load():
+    cfg = dict(_AU_DEFAULT)
+    try:
+        raw = get_setting(_AU_KEY, "") or ""
+        if raw:
+            d = _au_json.loads(raw)
+            if isinstance(d, dict):
+                for k in cfg:
+                    if k in d:
+                        cfg[k] = d[k]
+    except Exception:
+        pass
+    cfg["code"] = _au_int(cfg["code"], 0, 999999999, 0)
+    cfg["min"] = _au_int(cfg["min"], 0, 999999999, 0)
+    cfg["every"] = _au_int(cfg["every"], 1, 720, 12)
+    cfg["downloads"] = _au_int(cfg["downloads"], 0, 10 ** 12, 0)
+    cfg["enabled"] = 1 if cfg["enabled"] in (1, True, "1") else 0
+    cfg["force"] = 1 if cfg["force"] in (1, True, "1") else 0
+    for k in ("name", "url", "notes", "publish", "size", "file"):
+        cfg[k] = str(cfg[k] or "")
+    return cfg
+
+
+def _au_save(cfg):
+    set_setting(_AU_KEY, _au_json.dumps(cfg, ensure_ascii=False))
+
+
+def _au_now():
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime())
+
+
+def _au_live(cfg):
+    if not (cfg["enabled"] and cfg["code"] > 0 and cfg["url"]):
+        return False
+    return (not cfg["publish"]) or cfg["publish"] <= _au_now()
+
+
+def _au_dir():
+    d = os.path.join(app.static_folder, "app")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _au_base():
+    return (request.headers.get("X-Forwarded-Proto") or request.scheme) + "://" + request.host
+
+
+def _au_payload(cfg, force):
+    return {"code": cfg["code"], "name": cfg["name"], "notes": cfg["notes"], "force": 1 if force else 0,
+            "url": "/app/download", "every": cfg["every"], "size": cfg["size"],
+            "ext": 1 if (cfg["url"].startswith(("http://", "https://")) and not cfg["file"]) else 0}
+
+
+_AU_JS = """window.mtUpdShow=function(C,preview){
+if(document.getElementById('mtUpdOv'))return;
+var ov=document.createElement('div');ov.id='mtUpdOv';
+ov.style.cssText='position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483600;background:rgba(5,6,15,'+(C.force&&!preview?'.97':'.78')+');display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;font-family:Cairo,Tajawal,sans-serif;direction:rtl;-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)';
+var bx=document.createElement('div');
+bx.style.cssText='width:100%;max-width:380px;background:linear-gradient(160deg,#1c1c3a,#0f0f22);border:1px solid rgba(129,140,248,.45);border-radius:24px;padding:26px 22px;text-align:center;color:#e8e8f5;box-shadow:0 20px 60px rgba(0,0,0,.6);box-sizing:border-box';
+function el(t,css,txt){var e=document.createElement(t);if(css)e.style.cssText=css;if(txt!=null)e.textContent=txt;return e;}
+var ic=el('div','width:64px;height:64px;border-radius:50%;margin:0 auto 14px;display:flex;align-items:center;justify-content:center;background:rgba(99,102,241,.2);color:#818cf8');
+ic.innerHTML='<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="8 17 12 21 16 17"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/></svg>';
+bx.appendChild(ic);
+bx.appendChild(el('div','font-size:19px;font-weight:900;margin-bottom:6px',C.force?'تحديث إجباري':'تحديث جديد متوفر'));
+var vt=(C.name?('الإصدار '+C.name):'')+(C.size?((C.name?' · ':'')+C.size):'');
+if(vt)bx.appendChild(el('div','display:inline-block;font-size:12px;font-weight:800;padding:4px 12px;border-radius:12px;background:rgba(16,185,129,.14);color:#10b981;border:1px solid rgba(16,185,129,.35);margin-bottom:10px',vt));
+bx.appendChild(el('div','font-size:13px;color:#b8b8d0;line-height:1.8;margin-bottom:8px',C.force?'لازم تحدّث التطبيق عشان تكمل الاستخدام.':'حدّث التطبيق للاستفادة من آخر المميزات والإصلاحات.'));
+if(C.notes)bx.appendChild(el('div','text-align:right;font-size:13px;line-height:1.9;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.1);border-radius:14px;padding:10px 12px;max-height:26vh;overflow-y:auto;white-space:pre-wrap;word-break:break-word;margin-bottom:12px',C.notes));
+var pg=el('div','height:6px;border-radius:3px;background:rgba(255,255,255,.1);overflow:hidden;margin:6px 0 12px;display:none');
+var pf=el('div','height:100%;width:0;background:linear-gradient(90deg,#6366f1,#10b981);transition:width .25s linear');pg.appendChild(pf);bx.appendChild(pg);var info=el('div','font-size:12px;color:#b8b8d0;margin:-4px 0 10px;min-height:16px;display:none;direction:ltr');bx.appendChild(info);
+var go=el('button','width:100%;padding:13px;border:none;border-radius:14px;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;font:900 15px Cairo,sans-serif;cursor:pointer','تحديث الآن');
+var busy=0;
+function fmt(b){return b>1048576?(b/1048576).toFixed(1)+' MB':Math.round(b/1024)+' KB';}
+function markSkip(){try{localStorage.setItem('mtUpdDone'+C.code,'1');localStorage.setItem('mtUpdSkip'+C.code,String(Date.now()));}catch(e){}document.cookie='mtUpdDone'+C.code+'=1;path=/;max-age=31536000';document.cookie='mtUpdSkip'+C.code+'='+Date.now()+';path=/;max-age=31536000';}
+function direct(){go.textContent='جاري فتح التنزيل...';location.href=C.url;}
+function mtDl(){
+  if(busy)return;busy=1;markSkip();
+  if(C.ext){var w=null;try{w=window.open(C.url,'_blank');}catch(e){}if(!w){go.textContent='جاري فتح الرابط...';location.href=C.url;}else{go.textContent='تم فتح رابط التنزيل';setTimeout(done,800);}busy=0;return;}
+  pg.style.display='block';info.style.display='block';pf.style.width='2%';
+  go.style.opacity='.7';go.textContent='جاري التنزيل...';
+  if(!window.fetch||!window.ReadableStream||!window.Blob||!window.URL||!window.URL.createObjectURL){direct();return;}
+  var t0=Date.now(),got=0,chunks=[],tot=0;
+  function alt(){var b=el('button','display:block;width:100%;margin-top:8px;background:none;border:1px solid rgba(255,255,255,.2);border-radius:12px;color:#b8b8d0;font:800 12px Cairo,sans-serif;padding:9px;cursor:pointer','ما نزل؟ اضغط للتنزيل المباشر');b.onclick=function(){location.href=C.url;};bx.appendChild(b);}
+  fetch(C.url,{credentials:'same-origin'}).then(function(r){
+    if(!r.ok)throw 0;
+    tot=+r.headers.get('Content-Length')||0;
+    if(!r.body||!r.body.getReader||tot>62914560)throw 0;
+    var rd=r.body.getReader();
+    function pump(){return rd.read().then(function(x){
+      if(x.done)return;
+      chunks.push(x.value);got+=x.value.length;
+      var sec=(Date.now()-t0)/1000||1;
+      if(tot)pf.style.width=Math.min(99,got*100/tot)+'%';
+      info.textContent=(tot?Math.floor(got*100/tot)+'% · ':'')+fmt(got)+(tot?' / '+fmt(tot):'')+' · '+fmt(got/sec)+'/s';
+      return pump();});}
+    return pump();
+  }).then(function(){
+    var blob=new Blob(chunks,{type:'application/vnd.android.package-archive'});
+    var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='matari-'+C.code+'.apk';a.style.display='none';document.body.appendChild(a);a.click();
+    pf.style.width='100%';
+    info.style.direction='rtl';info.style.color='#10b981';info.textContent='تم التنزيل. افتح الملف من الإشعارات أو مجلد التنزيلات واضغط تثبيت.';
+    go.textContent='تم';go.style.opacity='1';alt();setTimeout(done,6000);
+  }).catch(function(){direct();});
+}
+go.onclick=function(){
+  if(preview){go.textContent='معاينة فقط (ما يتم تنزيل شي)';}
+  else{mtDl();}
+};
+bx.appendChild(go);
+var cp=el('button','margin-top:8px;background:none;border:none;color:#818cf8;font:800 12px Cairo,sans-serif;cursor:pointer;padding:6px','نسخ رابط التنزيل');
+cp.onclick=function(){var u=location.origin+C.url,ta=document.createElement('textarea');ta.value=u;ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');cp.textContent='تم النسخ';}catch(e){}document.body.removeChild(ta);};
+bx.appendChild(cp);
+function done(){if(ov.parentNode)ov.parentNode.removeChild(ov);document.documentElement.style.overflow='';}
+if(preview||!C.force){
+  var lt=el('button','display:block;width:100%;margin-top:4px;background:none;border:none;color:#8888aa;font:800 13px Cairo,sans-serif;cursor:pointer;padding:8px',preview?'إغلاق المعاينة':'لاحقاً');
+  lt.onclick=function(){if(!preview){try{localStorage.setItem('mtUpdSkip'+C.code,String(Date.now()));}catch(e){}document.cookie='mtUpdSkip'+C.code+'='+Date.now()+';path=/;max-age=31536000';}done();};
+  bx.appendChild(lt);
+}
+ov.appendChild(bx);document.body.appendChild(ov);
+if(C.force&&!preview)document.documentElement.style.overflow='hidden';
+};"""
+
+
+def _au_payload2(cfg, force, blind):
+    p = _au_payload(cfg, force)
+    if blind:
+        p["every"] = 87600
+    return p
+
+
+def _au_detect():
+    m = re.search(r"MatariApp/(\d{1,9})", request.headers.get("User-Agent", ""))
+    if m:
+        return int(m.group(1)), False
+    v = request.args.get("appv", "")
+    if v.isdigit() and len(v) <= 9:
+        return int(v), True
+    c = request.cookies.get("appv", "")
+    if c.isdigit() and len(c) <= 9:
+        return int(c), False
+    return None, False
+
+
+@app.after_request
+def _au_after(resp):
+    try:
+        if request.method != "GET":
+            return resp
+        pth = request.path
+        if pth.startswith(("/admin", "/api/", "/static/", "/app/")):
+            return resp
+        if resp.status_code in (301, 302, 303, 307, 308):
+            _v = request.args.get("appv", "")
+            if _v.isdigit() and len(_v) <= 9:
+                resp.set_cookie("appv", _v, max_age=31536000, samesite="Lax", httponly=True)
+            return resp
+        if resp.status_code != 200 or resp.mimetype != "text/html":
+            return resp
+        n, setck = _au_detect()
+        blind = False
+        if n is None:
+            if not re.search(r"; wv\)", request.headers.get("User-Agent", "")):
+                return resp
+            n, blind = 0, True
+        if setck:
+            resp.set_cookie("appv", str(n), max_age=31536000, samesite="Lax", httponly=True)
+        cfg = _au_load()
+        if not _au_live(cfg) or cfg["code"] <= n:
+            return resp
+        try:
+            if is_admin(current_user()) and request.args.get("au_test") != "1":
+                return resp
+        except Exception:
+            pass
+        force = bool(cfg["force"] or n < cfg["min"])
+        if not force:
+            return resp
+        html = resp.get_data(as_text=True)
+        a, b, c = html.rpartition("</body>")
+        if not b:
+            return resp
+        cj = _au_json.dumps(_au_payload2(cfg, force, blind)).replace("<", "\\u003c")
+        boot = ("<script>(function(){if(window.__mtUpd)return;window.__mtUpd=1;" + _AU_JS + "var C=" + cj + ";"
+                "function chk(){var dn=0;try{dn=localStorage.getItem('mtUpdDone'+C.code);}catch(e){}if(dn||document.cookie.indexOf('mtUpdDone'+C.code+'=')>=0)return;if(!C.force){var t=0;try{t=+localStorage.getItem('mtUpdSkip'+C.code)||0;}catch(e){}if(!t&&document.cookie.indexOf('mtUpdSkip'+C.code+'=')>=0)t=Date.now();if(Date.now()-t<C.every*3600000)return;}"
+                "mtUpdShow(C,false);}chk();document.addEventListener('visibilitychange',function(){if(!document.hidden)chk();});window.addEventListener('pageshow',chk);window.addEventListener('focus',chk);})();</script>")
+        resp.set_data(a + boot + b + c)
+    except Exception:
+        log.exception("[APPUPD] after_request")
+    return resp
+
+
+@app.route("/app/download")
+def au_download():
+    cfg = _au_load()
+    if not _au_live(cfg):
+        return "لا يوجد تحديث متاح حالياً", 404
+    try:
+        if request.method == "GET" and not request.headers.get("Range"):
+            cfg["downloads"] += 1
+            _au_save(cfg)
+    except Exception:
+        pass
+    try:
+        if cfg["file"] and _AU_FILE_RE.match(cfg["file"]):
+            fp = os.path.join(_au_dir(), cfg["file"])
+            if os.path.isfile(fp):
+                from flask import send_file as _au_sf
+                r = _au_sf(fp, mimetype="application/vnd.android.package-archive", as_attachment=True,
+                           download_name="matari-" + str(cfg["code"]) + ".apk", conditional=True, max_age=0)
+                r.headers["Cache-Control"] = "no-store"
+                return r
+    except Exception:
+        log.exception("[APPUPD] download")
+    return redirect(cfg["url"])
+
+
+# APP_UPDATE_DONE_V33
+# APP_UPDATE_EXT_V31
+# APP_UPDATE_RESUME_V30
+# APP_UPDATE_DL_V29
+# APP_UPDATE_BLIND_V28
+# APP_UPDATE_FIX_V27
+# FAB_ACCOUNT_V32
+_FAB_JS = """(function(){if(window.__mtFab)return;window.__mtFab=1;
+var IDS=['pnFab','globalRefreshBtn','refreshBtn'];
+var st=document.createElement('style');
+st.textContent='html:not([data-mtacc="1"]) #pnFab,html:not([data-mtacc="1"]) #globalRefreshBtn,html:not([data-mtacc="1"]) #refreshBtn{display:none!important}#pnFab,#globalRefreshBtn,#refreshBtn{touch-action:none;-webkit-user-select:none;user-select:none}';
+document.head.appendChild(st);
+function isAcc(){var p=location.pathname;while(p.length>1&&p.charAt(p.length-1)==='/')p=p.slice(0,-1);return p==='/dashboard';}
+function put(el,x,y){var w=el.offsetWidth||44,h=el.offsetHeight||44;x=Math.max(4,Math.min(innerWidth-w-4,x));y=Math.max(4,Math.min(innerHeight-h-4,y));
+el.style.setProperty('left',x+'px','important');el.style.setProperty('top',y+'px','important');el.style.setProperty('right','auto','important');el.style.setProperty('bottom','auto','important');return [x,y];}
+function setup(el){if(el.__mtd)return;el.__mtd=1;var key='mtFab_'+el.id;
+try{var v=(localStorage.getItem(key)||'').split(',');if(v.length===2&&isFinite(+v[0])&&isFinite(+v[1]))setTimeout(function(){put(el,+v[0],+v[1]);},60);}catch(e){}
+var sx=0,sy=0,ox=0,oy=0,on=false,mv=false,pid=null;
+el.addEventListener('pointerdown',function(e){var r=el.getBoundingClientRect();sx=e.clientX;sy=e.clientY;ox=r.left;oy=r.top;on=true;mv=false;pid=e.pointerId;try{el.setPointerCapture(pid);}catch(x){}});
+el.addEventListener('pointermove',function(e){if(!on)return;var dx=e.clientX-sx,dy=e.clientY-sy;
+if(!mv&&Math.abs(dx)+Math.abs(dy)<8)return;
+if(!mv){mv=true;try{el.setPointerCapture(pid);}catch(x){}}
+e.preventDefault();put(el,ox+dx,oy+dy);});
+function end(){if(!on)return;on=false;if(mv){var r=el.getBoundingClientRect();try{localStorage.setItem(key,Math.round(r.left)+','+Math.round(r.top));}catch(e){}}}
+el.addEventListener('dragstart',function(e){e.preventDefault();});el.addEventListener('contextmenu',function(e){if(mv)e.preventDefault();});el.addEventListener('pointerup',end);el.addEventListener('pointercancel',end);
+el.addEventListener('click',function(e){if(mv){e.stopImmediatePropagation();e.preventDefault();mv=false;}},true);}
+function tick(){var a=isAcc();document.documentElement.setAttribute('data-mtacc',a?'1':'0');if(!a)return;for(var i=0;i<IDS.length;i++){var el=document.getElementById(IDS[i]);if(el)setup(el);}}
+tick();setInterval(tick,500);window.addEventListener('popstate',tick);window.addEventListener('resize',tick);
+})();"""
+
+
+@app.after_request
+def _fab_after(resp):
+    try:
+        if request.method != "GET" or resp.status_code != 200 or resp.mimetype != "text/html":
+            return resp
+        if request.path.startswith(("/admin", "/api/", "/static/", "/app/")):
+            return resp
+        html = resp.get_data(as_text=True)
+        a, b, c = html.rpartition("</body>")
+        if not b or "__mtFab" in html:
+            return resp
+        resp.set_data(a + "<script>" + _FAB_JS + "</script>" + b + c)
+    except Exception:
+        log.exception("[FAB] after_request")
+    return resp
+
+
+
+# APP_UPDATE_AUTO_V26
+def _au_apk_info(path):
+    """يقرأ versionCode و versionName من AndroidManifest.xml داخل الـ APK. لو فشل يرجع (0, "")."""
+    import struct
+    try:
+        with _au_zip.ZipFile(path) as z:
+            data = z.read("AndroidManifest.xml")
+        if len(data) > 4 * 1024 * 1024 or len(data) < 16:
+            return 0, ""
+
+        def u16(o):
+            return struct.unpack_from("<H", data, o)[0]
+
+        def u32(o):
+            return struct.unpack_from("<I", data, o)[0]
+        if u16(0) != 0x0003:
+            return 0, ""
+        pos = u16(2)
+        end = min(len(data), u32(4))
+        strings = []
+        while pos + 8 <= end:
+            ctype, hsize, csize = u16(pos), u16(pos + 2), u32(pos + 4)
+            if csize < 8:
+                break
+            if ctype == 0x0001 and not strings:
+                n = u32(pos + 8)
+                if n > 50000:
+                    return 0, ""
+                utf8 = bool(u32(pos + 16) & 0x100)
+                base = pos + u32(pos + 20)
+                for i in range(n):
+                    p = base + u32(pos + hsize + 4 * i)
+                    if utf8:
+                        if data[p] & 0x80:
+                            p += 1
+                        p += 1
+                        b = data[p]
+                        p += 1
+                        if b & 0x80:
+                            b = ((b & 0x7F) << 8) | data[p]
+                            p += 1
+                        strings.append(data[p:p + b].decode("utf-8", "replace"))
+                    else:
+                        ln = u16(p)
+                        p += 2
+                        if ln & 0x8000:
+                            ln = ((ln & 0x7FFF) << 16) | u16(p)
+                            p += 2
+                        strings.append(data[p:p + 2 * ln].decode("utf-16-le", "replace"))
+            elif ctype == 0x0102 and strings:
+                name_i = u32(pos + hsize + 4)
+                if name_i < len(strings) and strings[name_i] == "manifest":
+                    a0 = pos + hsize + u16(pos + hsize + 8)
+                    asz = u16(pos + hsize + 10) or 20
+                    cnt = u16(pos + hsize + 12)
+                    code, vname = 0, ""
+                    for k in range(min(cnt, 64)):
+                        a = a0 + k * asz
+                        an = u32(a + 4)
+                        dtype = data[a + 15]
+                        val = u32(a + 16)
+                        nm = strings[an] if an < len(strings) else ""
+                        if nm == "versionCode" and dtype in (0x10, 0x11):
+                            code = val
+                        elif nm == "versionName":
+                            si = val if dtype == 0x03 else u32(a + 8)
+                            if si < len(strings):
+                                vname = strings[si]
+                    return (code if 1 <= code <= 999999999 else 0), vname[:20]
+            pos += csize
+    except Exception:
+        pass
+    return 0, ""
+
+
+def _au_remove_old(keep=""):
+    try:
+        for fn in os.listdir(_au_dir()):
+            if _AU_FILE_RE.match(fn) and fn != keep:
+                os.remove(os.path.join(_au_dir(), fn))
+    except Exception:
+        log.exception("[APPUPD] cleanup")
+
+
+@app.route("/admin/app-update", methods=["GET", "POST"])
+@admin_required
+def admin_app_update():
+    cfg = _au_load()
+    if request.method == "POST":
+        if not _chat_origin_ok():
+            return "forbidden", 403
+        act = request.form.get("act", "save")
+        if act == "remove_file":
+            _au_remove_old("")
+            if cfg["file"]:
+                cfg.update(url="", file="", size="", enabled=0)
+                _au_save(cfg)
+            audit("app_update_remove_file", "")
+            flash("تم حذف ملف التطبيق وإيقاف التحديث.", "success")
+            return redirect(url_for("admin_app_update"))
+        code_raw = (request.form.get("code", "") or "").strip()
+        code = _au_int(code_raw, 1, 999999999, 0)
+        name = (request.form.get("name", "") or "").strip()
+        if code_raw and not code:
+            flash("رقم الإصدار لازم رقم صحيح أكبر من صفر، أو اتركه فاضي ويتعبّى تلقائياً.", "error")
+            return redirect(url_for("admin_app_update"))
+        if name and not _AU_NAME_RE.match(name):
+            flash("اسم الإصدار: حروف إنجليزية وأرقام ونقطة فقط (حتى 20).", "error")
+            return redirect(url_for("admin_app_update"))
+        new = dict(cfg)
+        new["name"] = name
+        new["enabled"] = 1 if request.form.get("enabled") == "on" else 0
+        new["force"] = 1 if request.form.get("force") == "on" else 0
+        min_raw = request.form.get("min", "0")
+        new["every"] = _au_int(request.form.get("every", "12"), 1, 720, 12)
+        notes_in = (request.form.get("notes", "") or "").strip()[:600]
+        new["notes"] = notes_in
+        pm = _AU_PUB_RE.match(request.form.get("publish_utc", "") or "")
+        new["publish"] = (pm.group(1) + " " + pm.group(2)) if pm else ""
+        f = request.files.get("apk")
+        link = (request.form.get("url", "") or "").strip()
+        if f and f.filename:
+            tmp = os.path.join(_au_dir(), "upload.tmp")
+            total = 0
+            try:
+                with open(tmp, "wb") as out:
+                    while True:
+                        chunk = f.stream.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > _AU_MAX:
+                            raise ValueError("حجم الملف أكبر من 95 ميغا.")
+                        out.write(chunk)
+                if total < 1024 or not _au_zip.is_zipfile(tmp):
+                    raise ValueError("الملف مو APK صالح.")
+                with _au_zip.ZipFile(tmp) as z:
+                    if "AndroidManifest.xml" not in z.namelist():
+                        raise ValueError("الملف مو APK صالح (ما فيه AndroidManifest).")
+                if not code or not name:
+                    _ac, _an = _au_apk_info(tmp)
+                    if not code and _ac:
+                        code = _ac
+                    if not name and _an and _AU_NAME_RE.match(_an):
+                        name = _an
+                        new["name"] = name
+                if not code:
+                    code = cfg["code"] + 1
+                final = "matari-" + str(code) + ".apk"
+                os.replace(tmp, os.path.join(_au_dir(), final))
+                _au_remove_old(final)
+                new["url"] = "/static/app/" + final
+                new["file"] = final
+                new["size"] = str(round(total / 1048576.0, 1)) + " MB"
+            except Exception as e:
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+                flash("فشل رفع الملف: " + str(e)[:120], "error")
+                return redirect(url_for("admin_app_update"))
+        elif link:
+            if not _AU_URL_RE.match(link):
+                flash("الرابط لازم يبدأ بـ http:// أو https://", "error")
+                return redirect(url_for("admin_app_update"))
+            new["url"] = link
+            new["file"] = ""
+            new["size"] = ""
+            _au_remove_old("")
+        changed = bool(link or (f and f.filename))
+        if not code:
+            code = (cfg["code"] + 1) if changed else (cfg["code"] or 1)
+        new["code"] = code
+        new["min"] = _au_int(min_raw, 0, code, 0)
+        if changed:
+            new["enabled"] = 1
+            if not notes_in:
+                new["notes"] = "تحديث جديد فيه تحسينات وإصلاحات."
+        elif not notes_in:
+            new["notes"] = cfg["notes"]
+        if not name and not changed:
+            new["name"] = cfg["name"]
+        if new["enabled"] and not new["url"]:
+            flash("ارفع ملف APK أو حط رابط تنزيل قبل التفعيل.", "error")
+            return redirect(url_for("admin_app_update"))
+        _au_save(new)
+        audit("app_update_save", "code=" + str(code) + " force=" + str(new["force"]) + " on=" + str(new["enabled"]))
+        flash("تم حفظ إعدادات التحديث.", "success")
+        return redirect(url_for("admin_app_update"))
+
+    live = _au_live(cfg)
+    if not cfg["enabled"]:
+        st, col = "متوقف", "#8888aa"
+    elif live:
+        st, col = "منشور الآن", "#10b981"
+    else:
+        st, col = "مجدول (لم يحن وقته)", "#f59e0b"
+    pill = ('<span style="display:inline-block;padding:5px 12px;border-radius:12px;font-size:12px;font-weight:800;margin:3px;background:'
+            + col + '22;color:' + col + ';border:1px solid ' + col + '55">')
+    info = (pill + esc(st) + '</span>' + pill + 'آخر إصدار: ' + esc(str(cfg["code"])) + ' ' + esc(cfg["name"]) + '</span>'
+            + pill + 'مرات التنزيل: ' + str(cfg["downloads"]) + '</span>')
+    if cfg["file"]:
+        info += pill + 'ملف مرفوع: ' + esc(cfg["size"]) + '</span>'
+    elif cfg["url"]:
+        info += pill + 'رابط خارجي</span>'
+    chk = lambda v: " checked" if v else ""
+    body = ('<div class="container" style="max-width:640px"><div class="section-title">تحديث التطبيق</div>'
+            '<a href="/admin" class="btn btn-ghost btn-sm" style="margin-bottom:14px">رجوع</a>'
+            '<div class="card" style="padding:14px;margin-bottom:14px">' + info + '</div>'
+            '<form method="post" enctype="multipart/form-data" id="auForm" class="card" style="padding:16px">'
+            '<input type="hidden" name="act" value="save"><input type="hidden" name="publish_utc" id="auPub">'
+            '<div style="font-size:13px;line-height:1.9;margin-bottom:14px;padding:10px 12px;border-radius:12px;background:rgba(99,102,241,.12);color:var(--muted)">ارفع ملف APK (أو حط رابط) واضغط حفظ، والباقي يتعبّى تلقائياً: رقم الإصدار واسمه يُقرآن من الـ APK نفسه، ونص "شو الجديد" يكون جاهز.</div>'
+            '<label style="display:flex;gap:10px;align-items:center;font-weight:800;margin-bottom:14px"><input type="checkbox" name="enabled" style="width:20px;height:20px"' + chk(cfg["enabled"] or not cfg["code"]) + '> تفعيل التحديث</label>'
+            '<div class="field"><label>ملف APK (يرفع للسيرفر)</label><input type="file" name="apk" accept=".apk,application/vnd.android.package-archive"></div>'
+            '<div class="field"><label>أو رابط تنزيل خارجي (تيليجرام، ميديافاير، ...)</label><input type="text" name="url" dir="ltr" placeholder="https://" value="' + esc("" if cfg["file"] else cfg["url"]) + '"></div>'
+            '<label style="display:flex;gap:10px;align-items:center;font-weight:800;margin:10px 0"><input type="checkbox" name="force" id="auForce" style="width:20px;height:20px"' + chk(cfg["force"]) + '> تحديث إجباري (ما يقدر يتخطاه)</label>'
+            '<details style="margin:12px 0"><summary style="cursor:pointer;font-weight:800;color:var(--primary2)">خيارات إضافية (اختياري)</summary><div style="margin-top:12px">'
+            '<div class="field"><label>رقم الإصدار (فاضي = تلقائي)</label><input type="number" name="code" id="auCode" min="1" placeholder="تلقائي (التالي: ' + str((cfg["code"] or 0) + 1) + ')"></div>'
+            '<div class="field"><label>اسم الإصدار (فاضي = من الـ APK)</label><input type="text" name="name" id="auName" maxlength="20" placeholder="' + esc(cfg["name"] or "تلقائي") + '"></div>'
+            '<div class="field"><label>شو الجديد (فاضي = نص جاهز)</label><textarea name="notes" id="auNotes" rows="3" maxlength="600" placeholder="' + esc(cfg["notes"] or "تحديث جديد فيه تحسينات وإصلاحات.") + '"></textarea></div>'
+            '<div class="field"><label>أقل إصدار مسموح (0 = بدون)</label><input type="number" name="min" min="0" value="' + str(cfg["min"]) + '"></div>'
+            '<div class="field"><label>التذكير للتحديث الاختياري: كل كم ساعة</label><input type="number" name="every" min="1" max="720" value="' + str(cfg["every"]) + '"></div>'
+            '<div class="field"><label>جدولة النشر (بتوقيت جوالك)</label><input type="datetime-local" id="auLocal" data-utc="' + esc(cfg["publish"]) + '"></div>'
+            '</div></details>'
+            '<button class="btn btn-primary" style="width:100%;margin-top:6px">حفظ</button></form>'
+            '<div class="card" style="padding:14px;margin-top:14px"><div style="font-weight:900;margin-bottom:10px">معاينة النافذة</div>'
+            '<div style="display:flex;gap:10px;flex-wrap:wrap"><button type="button" class="btn btn-ghost" id="auPv0">معاينة اختياري</button>'
+            '<button type="button" class="btn btn-ghost" id="auPv1">معاينة إجباري</button></div></div>')
+    if cfg["file"]:
+        body += ('<form method="post" class="card" style="padding:14px;margin-top:14px" onsubmit="return confirm(\'تحذف الملف المرفوع وتوقف التحديث؟\')">'
+                 '<input type="hidden" name="act" value="remove_file"><button class="btn btn-ghost">حذف ملف التطبيق المرفوع</button></form>')
+    body += ('<div class="card" style="padding:14px;margin-top:14px;font-size:13px;line-height:2">'
+             '<div style="font-weight:900;margin-bottom:6px">كيف يعرف التطبيق؟</div>'
+             'التطبيق (WebView) يفتح الموقع بالشكل: <span dir="ltr" style="display:block;background:rgba(0,0,0,.25);padding:6px 10px;border-radius:10px;font-size:12px">' + esc(_au_base()) + '/?appv=VERSION_CODE</span>'
+             'غيّر الرقم في كل نسخة تبنيها، والنافذة تظهر تلقائياً داخل الموقع للنسخ الأقدم. '
+             'ولو ما مرّرت الرقم، النافذة تطلع تلقائياً لكل مستخدم داخل التطبيق (WebView).</div></div>')
+    body += ('<script>' + _AU_JS + """
+(function(){
+var L=document.getElementById('auLocal');
+function pad(n){return (n<10?'0':'')+n;}
+if(L&&L.getAttribute('data-utc')){var d=new Date(L.getAttribute('data-utc').replace(' ','T')+':00Z');if(!isNaN(d.getTime())){L.value=d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'T'+pad(d.getHours())+':'+pad(d.getMinutes());}}
+document.getElementById('auForm').addEventListener('submit',function(){var v=L.value;var u='';if(v){var x=new Date(v);if(!isNaN(x.getTime()))u=x.toISOString();}document.getElementById('auPub').value=u;});
+function cfg(f){var n=document.getElementById('auName'),t=document.getElementById('auNotes');return {code:+document.getElementById('auCode').value||0,name:n.value||n.placeholder,notes:t.value||t.placeholder,force:f,url:'#',every:12,size:''};}
+document.getElementById('auPv0').onclick=function(){mtUpdShow(cfg(0),true);};
+document.getElementById('auPv1').onclick=function(){mtUpdShow(cfg(1),true);};
+})();</script>""")
+    return page("admin_app_update", body=body, active="")
 
 
 if __name__ == "__main__":
