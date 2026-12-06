@@ -11513,6 +11513,290 @@ def self_heal_schema(force_rebuild=False):
     return report
 
 
+# SMART_HEAL_V26
+# ===== الإصلاح الذكي الشامل: يكتشف كل جداول الكود تلقائياً ويصلح الناقص (جداول، أعمدة، قيود فريدة، فهارس) ثم يتحقق =====
+import ast as _sh_ast
+
+_SH = {"defs": None, "idx": None, "last_guard": 0.0}
+_SH_GUARD_EVERY = 20
+# احتياطي: لو تعذر قراءة الكود، هذي تعريفات الجداول المنشأة عند الطلب (الاكتشاف التلقائي يغطي أي جدول جديد لاحقاً)
+_SH_STATIC = (
+    "CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id INTEGER NOT NULL, to_id INTEGER, text TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')), is_read INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, reports INTEGER DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS chat_blocks(user_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL, PRIMARY KEY(user_id, blocked_id))",
+    "CREATE TABLE IF NOT EXISTS chat_mutes(user_id INTEGER PRIMARY KEY, until TEXT NOT NULL, reason TEXT DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS chat_rings(user_id INTEGER PRIMARY KEY, ring TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS chat_reports(msg_id INTEGER NOT NULL, reporter_id INTEGER NOT NULL, PRIMARY KEY(msg_id, reporter_id))",
+    "CREATE TABLE IF NOT EXISTS custom_rings(key TEXT PRIMARY KEY, name TEXT NOT NULL, svg_code TEXT DEFAULT '', img_file TEXT DEFAULT '', enabled INTEGER DEFAULT 1, created_at TEXT DEFAULT (datetime('now')))",
+    "CREATE TABLE IF NOT EXISTS login_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT NOT NULL, ts INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS support_faq(id INTEGER PRIMARY KEY AUTOINCREMENT, keywords TEXT NOT NULL, answer TEXT NOT NULL, is_active INTEGER DEFAULT 1, hits INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')), title TEXT DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS user_oauth(id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, provider_uid TEXT NOT NULL, user_id INTEGER NOT NULL, email TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(provider, provider_uid))",
+    "CREATE TABLE IF NOT EXISTS tg_login_tokens(token TEXT PRIMARY KEY, code TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', tg_id TEXT DEFAULT '', tg_name TEXT DEFAULT '', created_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS pn_dismissed(user_id INTEGER NOT NULL, ikey TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id, ikey))",
+    "CREATE TABLE IF NOT EXISTS pending_sellers (number_id INTEGER, user_id INTEGER, created_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS code_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, number_id INTEGER, phone TEXT, code TEXT, platform TEXT, created_at TEXT DEFAULT (datetime('now')))",
+    "CREATE INDEX IF NOT EXISTS idx_chat_room ON chat_messages(to_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_login_attempts_k ON login_attempts(k, ts)",
+)
+_SH_IDX_RE = re.compile(r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)\s+ON\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)", re.I)
+_SH_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+
+def _sh_fold(node):
+    """يدمج النصوص الثابتة ('a' 'b' و 'a' + 'b') بدون تنفيذ أي كود."""
+    if isinstance(node, _sh_ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, _sh_ast.BinOp) and isinstance(node.op, _sh_ast.Add):
+        a = _sh_fold(node.left)
+        b = _sh_fold(node.right) if a is not None else None
+        if a is not None and b is not None:
+            return a + b
+    return None
+
+
+def _sh_collect_texts():
+    """يقرأ web.py نفسه ويرجع كل النصوص الثابتة اللي فيها إنشاء جدول أو فهرس (idempotent فقط)."""
+    try:
+        with open(os.path.abspath(__file__), encoding="utf-8") as f:
+            tree = _sh_ast.parse(f.read())
+    except Exception as e:
+        log.warning("[SMART-HEAL] تعذر قراءة الكود للاكتشاف التلقائي (يُستخدم الاحتياطي): %s", e)
+        return []
+    out, seen = [], set()
+    for node in _sh_ast.walk(tree):
+        if isinstance(node, (_sh_ast.Constant, _sh_ast.BinOp)):
+            t = _sh_fold(node)
+            if t and t not in seen:
+                u = t.upper()
+                if "CREATE TABLE IF NOT EXISTS" in u or "INDEX IF NOT EXISTS" in u:
+                    seen.add(t)
+                    out.append(t)
+    return out
+
+
+def _sh_uniques(mem, name, cols):
+    """القيود الفريدة المطلوبة للجدول: المفتاح الأساسي + أي UNIQUE."""
+    res = []
+    pk = [c["name"] for c in sorted([c for c in cols if c["pk"]], key=lambda c: c["pk"])]
+    if pk:
+        res.append(tuple(pk))
+    for r in mem.execute("PRAGMA index_list(%s)" % _qid(name)).fetchall():
+        if r[2]:
+            ic = tuple(x[2] for x in mem.execute("PRAGMA index_info(%s)" % _qid(r[1])).fetchall())
+            if ic and set(ic) != set(pk) and ic not in res:
+                res.append(ic)
+    return res
+
+
+def _sh_build():
+    """يبني سجل الجداول من الكود: {اسم: {sql, cols, extra, uniq}} + الفهارس. الجداول الأساسية (SCHEMA) يتولاها الإصلاح الأصلي."""
+    core = set()
+    try:
+        tcore, _ri = _reference_schema()
+        core |= set(tcore)
+    except Exception:
+        pass
+    try:
+        m = sqlite3.connect(":memory:")
+        m.executescript(META_SCHEMA)
+        core |= {r[0] for r in m.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        m.close()
+    except Exception:
+        pass
+    defs, idx = {}, {}
+    for t in list(_sh_collect_texts()) + list(_SH_STATIC):
+        mem = sqlite3.connect(":memory:")
+        try:
+            try:
+                mem.executescript(t)
+            except sqlite3.Error:
+                for mm in _SH_IDX_RE.finditer(t):
+                    if mm.group(2) not in core:
+                        idx[mm.group(1)] = (mm.group(2), mm.group(0))
+                continue
+            for (name,) in mem.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                if name in core or not _SH_NAME_RE.match(name):
+                    continue
+                sql = mem.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()[0]
+                cols = _table_cols(mem, name)
+                defs.setdefault(name, []).append((sql, cols, _sh_uniques(mem, name, cols)))
+            for iname, tb, isql in mem.execute("SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL").fetchall():
+                if tb not in core:
+                    idx[iname] = (tb, isql)
+        except Exception as e:
+            log.warning("[SMART-HEAL] تجاهل تعريف غير مفهوم: %s", e)
+        finally:
+            mem.close()
+    out = {}
+    for name, lst in defs.items():
+        best = max(lst, key=lambda x: len(x[1]))
+        have = {c["name"] for c in best[1]}
+        extra = []
+        for _s, cols, _u in lst:
+            for c in cols:
+                if c["name"] not in have and not c["pk"]:
+                    extra.append(c)
+                    have.add(c["name"])
+        out[name] = {"sql": best[0], "cols": best[1], "extra": extra, "uniq": best[2]}
+    return out, idx
+
+
+def _sh_unique_state(con, name):
+    cols_now = _table_cols(con, name)
+    covered = []
+    pk_now = {c["name"] for c in cols_now if c["pk"]}
+    if pk_now:
+        covered.append(pk_now)
+    for r in con.execute("PRAGMA index_list(%s)" % _qid(name)).fetchall():
+        if r[2]:
+            covered.append({x[2] for x in con.execute("PRAGMA index_info(%s)" % _qid(r[1])).fetchall()})
+    return {c["name"] for c in cols_now}, covered
+
+
+def _sh_apply_unique(con, name, uniqs, report, backed):
+    names_now, covered = _sh_unique_state(con, name)
+    for cols in uniqs:
+        if not set(cols) <= names_now or set(cols) in covered:
+            continue
+        q = _qid(name)
+        nn = " AND ".join(_qid(c) + " IS NOT NULL" for c in cols)
+        grp = ", ".join(_qid(c) for c in cols)
+        cond = "%s AND rowid NOT IN (SELECT MAX(rowid) FROM %s WHERE %s GROUP BY %s)" % (nn, q, nn, grp)
+        dups = con.execute("SELECT COUNT(*) FROM %s WHERE %s" % (q, cond)).fetchone()[0]
+        if dups:
+            if not backed[0]:
+                con.commit()
+                bk = _backup_db_file("smart")
+                backed[0] = True
+                _heal_record(con, report, "backup", "*", None, "نسخة احتياطية قبل حذف المكرر: " + os.path.basename(bk))
+            con.execute("DELETE FROM %s WHERE %s" % (q, cond))
+            _heal_record(con, report, "dedupe", name, None, "حُذف %d صف مكرر (أُبقي الأحدث) لتفعيل القيد الفريد" % dups)
+        con.execute("CREATE UNIQUE INDEX IF NOT EXISTS %s ON %s(%s)" % (_qid("uq_smart_%s_%s" % (name, "_".join(cols))), q, grp))
+        _heal_record(con, report, "unique_index", name, ",".join(cols), "أُضيف قيد فريد (مطلوب لـ ON CONFLICT ولمنع التكرار)")
+        covered.append(set(cols))
+
+
+def _sh_heal(report):
+    """يصلح كل جداول الكود: ناقص → ينشئه، أعمدة ناقصة → يضيفها، قيد فريد ناقص → يضيفه، ثم يتحقق ويكتب ملخص."""
+    if _SH["defs"] is None:
+        _SH["defs"], _SH["idx"] = _sh_build()
+    defs, idxs = _SH["defs"], _SH["idx"]
+    start = len(report["actions"])
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    backed = [False]
+    try:
+        con.execute("PRAGMA foreign_keys=OFF")
+        con.executescript(META_SCHEMA)
+        con.commit()
+        existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for name, d in defs.items():
+            try:
+                if name not in existing:
+                    con.execute(d["sql"].replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
+                    existing.add(name)
+                    _heal_record(con, report, "create_table", name, None, "جدول ناقص (اكتشاف تلقائي من الكود) — تم إنشاؤه")
+                have = {c["name"] for c in _table_cols(con, name)}
+                for rc in d["cols"] + d["extra"]:
+                    if rc["name"] in have or rc["pk"]:
+                        continue
+                    decl, warn = _column_decl(rc)
+                    con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (_qid(name), _qid(rc["name"]), decl))
+                    have.add(rc["name"])
+                    _heal_record(con, report, "add_column", name, rc["name"], "عمود ناقص — أُضيف (%s)" % decl)
+                    if warn:
+                        _heal_warn(report, "%s.%s: %s" % (name, rc["name"], warn))
+                _sh_apply_unique(con, name, d["uniq"], report, backed)
+                con.commit()
+            except sqlite3.Error as e:
+                try:
+                    con.rollback()
+                except Exception:
+                    pass
+                _heal_warn(report, "%s: تعذر الإصلاح (%s)" % (name, e))
+        for iname, (tb, sql) in idxs.items():
+            if tb in existing:
+                try:
+                    con.execute(sql)
+                except sqlite3.Error:
+                    pass
+        con.commit()
+        # تحقق نهائي من كل شي
+        existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        problems = 0
+        for name, d in defs.items():
+            if name not in existing:
+                problems += 1
+                _heal_warn(report, "تحقق: الجدول %s ما زال ناقصاً" % name)
+                continue
+            names_now, covered = _sh_unique_state(con, name)
+            miss = [c["name"] for c in d["cols"] if c["name"] not in names_now and not c["pk"]]
+            if miss:
+                problems += 1
+                _heal_warn(report, "تحقق: %s ينقصه %s" % (name, ", ".join(miss)))
+            for cols in d["uniq"]:
+                if set(cols) <= names_now and set(cols) not in covered:
+                    problems += 1
+                    _heal_warn(report, "تحقق: %s بدون قيد فريد على (%s)" % (name, ", ".join(cols)))
+        report["summary"] = "فحص شامل: %d جدول من الكود%s، خطوات الإصلاح: %d" % (
+            len(defs), "" if not problems else (" (%d مشكلة متبقية)" % problems), len(report["actions"]) - start)
+    finally:
+        con.close()
+
+
+def _sh_reset_flags():
+    """يصفّر أعلام الجاهزية المخزنة في الذاكرة حتى تعيد الميزات فحص جداولها."""
+    g = globals()
+    try:
+        if isinstance(g.get("_CHAT_READY"), dict):
+            g["_CHAT_READY"]["ok"] = False
+        if isinstance(g.get("_PN_DM_READY"), list):
+            g["_PN_DM_READY"][0] = False
+    except Exception:
+        pass
+
+
+_sh_core_heal = self_heal_schema
+
+
+def self_heal_schema(force_rebuild=False):
+    """الإصلاح الذكي الشامل = الإصلاح الأصلي (جداول SCHEMA) + اكتشاف تلقائي لكل جداول الكود وإصلاحها + تحقق نهائي."""
+    global _schema_sig_seen
+    report = _sh_core_heal(force_rebuild)
+    with _SCHEMA_LOCK:
+        n0 = len(report["actions"])
+        try:
+            _sh_heal(report)
+        except Exception as e:
+            report["ok"] = False
+            _heal_warn(report, "الإصلاح الذكي الشامل: %s" % e)
+            log.exception("[SMART-HEAL] fatal")
+        if len(report["actions"]) > n0:
+            _sh_reset_flags()
+        _schema_sig_seen = _db_file_signature()
+    return report
+
+
+@app.before_request
+def _smart_guard_before_request():
+    """كل 20 ثانية فحص سريع: لو جدول من جداول الكود ناقص يشغّل الإصلاح الذكي قبل تنفيذ الطلب."""
+    now = time.time()
+    if now - _SH["last_guard"] < _SH_GUARD_EVERY:
+        return None
+    _SH["last_guard"] = now
+    try:
+        if _SH["defs"] is None:
+            _SH["defs"], _SH["idx"] = _sh_build()
+        con = sqlite3.connect(DB_PATH, timeout=5)
+        try:
+            have = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            con.close()
+        if any(n not in have for n in _SH["defs"]):
+            self_heal_schema()
+    except Exception:
+        log.exception("[SMART-HEAL] guard")
+    return None
+
+
 @app.before_request
 def _self_heal_before_request():
     """يتحقق قبل كل طلب: لو تغير ملف الداتابيز (استعادة نسخة مثلاً) يُعاد الإصلاح الذاتي."""
@@ -11813,6 +12097,8 @@ def admin_database_heal():
     lines = list(rep["actions"]) + ["⚠️ " + w for w in rep["warnings"]]
     if not lines:
         lines = ["قاعدة البيانات سليمة ومحدثة ولا تحتاج أي إصلاح."]
+    if rep.get("summary"):
+        lines.append(rep["summary"])
     _set_db_action(rep["ok"] and not rep["warnings"], "نتيجة الإصلاح التلقائي", lines)
     return redirect(url_for("admin_database"))
 
@@ -12889,7 +13175,7 @@ def admin_errors_smart_fix():
     finally:
         con.close()
     audit("smart_fix", "actions=%d integrity=%s" % (len(rep["actions"]), integ))
-    flash("تم الفحص: خطوات الإصلاح %d، فحص السلامة: %s" % (len(rep["actions"]), integ),
+    flash(("تم الفحص: خطوات الإصلاح %d، فحص السلامة: %s" % (len(rep["actions"]), integ)) + ((" | " + rep["summary"]) if rep.get("summary") else ""),
           "success" if integ == "ok" else "error")
     return redirect(url_for("admin_errors_page"))
 
