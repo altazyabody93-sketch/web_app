@@ -18224,8 +18224,11 @@ def _pn_items(u):
             if not ((h.startswith("/") and not h.startswith("//")) or h.lower().startswith(("http://", "https://"))):
                 h = ""
             lv = str(r["level"] or "info")
-            add("adm", r["created_at"], "إشعار الإدارة", _PN_CODE_RE.sub("", str(r["text"] or "")), h,
+            _ph = _ann_html(r["text"])  # ANN-HTML-V1
+            add("adm", r["created_at"], "إشعار الإدارة", (_ann_plain(r["text"]) if _ph else _PN_CODE_RE.sub("", str(r["text"] or ""))), h,
                 lv if lv in ("success", "error", "warn") else "info")
+            if _ph:
+                out[-1]["hx"] = _ph
     except Exception:
         log.exception("[PN] announcements")
     for _it in out:
@@ -18401,6 +18404,7 @@ _PN_HTML = """<style>
 .pn-bd{flex:1;min-width:0}
 .pn-t{font-size:13px;font-weight:900}
 .pn-x{font-size:12px;color:var(--muted);margin-top:2px;line-height:1.6;word-break:break-word;white-space:pre-wrap}
+.pn-x.pn-hx{white-space:normal;position:relative;overflow:hidden;isolation:isolate;margin-top:8px;color:var(--text);font-size:13px}.pn-hx a{color:inherit}
 .pn-d{font-size:10px;color:var(--muted);margin-top:4px;opacity:.8}
 .pn-empty{text-align:center;color:var(--muted);font-size:13px;padding:26px 10px}
 </style>
@@ -18474,10 +18478,10 @@ function render(){
     ic.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">'+(ICONS[i.k]||ICONS.adm)+'</svg>';
     var bd=document.createElement('div');bd.className='pn-bd';
     var t1=document.createElement('div');t1.className='pn-t';t1.textContent=i.ti;
-    var t2=document.createElement('div');t2.className='pn-x';t2.textContent=i.tx;var more=null;
-    if(i.tx&&i.tx.length>110){t2.className='pn-x cl';more=document.createElement('div');more.className='pn-more';more.textContent='المزيد';more.onclick=function(ev){ev.stopPropagation();var c=t2.className.indexOf('cl')>=0;t2.className=c?'pn-x':'pn-x cl';more.textContent=c?'أقل':'المزيد';};}
+    var t2=document.createElement('div');t2.className='pn-x';var more=null;if(i.hx){t2.className='pn-x pn-hx';t2.innerHTML=i.hx;}else{t2.textContent=i.tx;}
+    if(!i.hx&&i.tx&&i.tx.length>110){t2.className='pn-x cl';more=document.createElement('div');more.className='pn-more';more.textContent='المزيد';more.onclick=function(ev){ev.stopPropagation();var c=t2.className.indexOf('cl')>=0;t2.className=c?'pn-x':'pn-x cl';more.textContent=c?'أقل':'المزيد';};}
     var t3=document.createElement('div');t3.className='pn-d';t3.textContent=ago(i.t);
-    bd.appendChild(t1);if(i.tx)bd.appendChild(t2);if(more)bd.appendChild(more);bd.appendChild(t3);if(i.upd){var ub=document.createElement('div');ub.style.cssText='display:inline-block;background:#f59e0b;color:#1a1a1a;padding:6px 14px;border-radius:10px;font-size:12px;font-weight:900;margin-top:8px';ub.textContent='تحديث الآن';bd.appendChild(ub);}
+    bd.appendChild(t1);if(i.tx||i.hx)bd.appendChild(t2);if(more)bd.appendChild(more);bd.appendChild(t3);if(i.upd){var ub=document.createElement('div');ub.style.cssText='display:inline-block;background:#f59e0b;color:#1a1a1a;padding:6px 14px;border-radius:10px;font-size:12px;font-weight:900;margin-top:8px';ub.textContent='تحديث الآن';bd.appendChild(ub);}
     row.appendChild(ic);row.appendChild(bd);
     if(!(i.upd&&i.force)){var dl2=document.createElement('button');dl2.type='button';dl2.className='pn-del';dl2.setAttribute('aria-label','حذف');dl2.innerHTML='&times;';dl2.onclick=function(ev){ev.stopPropagation();delItems([i]);};row.appendChild(dl2);}
     if(i.upd){row.style.cursor='pointer';row.onclick=function(){updGo(i);};}else if(okUrl(i.h)){row.style.cursor='pointer';row.onclick=function(){location.href=i.h;};}
@@ -19110,6 +19114,246 @@ document.getElementById('auPv0').onclick=function(){mtUpdShow(cfg(0),true);};
 document.getElementById('auPv1').onclick=function(){mtUpdShow(cfg(1),true);};
 })();</script>""")
     return page("admin_app_update", body=body, active="")
+
+
+# ===== ANN-HTML-V1: عرض تصميم HTML داخل إشعارات الإدارة بعد تنظيف صارم (قائمة بيضاء) =====
+# السبب الأصلي: لوحة الجرس تعرض نص الإشعار بـ textContent. هنا نرسل نسخة HTML منظّفة في الحقل hx.
+# لحذف الميزة: احذف هذه الكتلة وتعديلات ANN-HTML-V1 الصغيرة في _pn_items و_PN_HTML.
+from html.parser import HTMLParser as _AnnParser
+import html as _annhtmlmod
+
+_ANN_TAGS = {"div", "span", "p", "br", "b", "strong", "i", "em", "u", "s", "small", "a", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5",
+             "hr", "img", "table", "thead", "tbody", "tr", "td", "th", "svg", "g", "path", "circle", "ellipse", "rect", "line",
+             "polyline", "polygon", "defs", "lineargradient", "radialgradient", "stop"}
+_ANN_SHAPES = {"path", "circle", "ellipse", "rect", "line", "polyline", "polygon", "stop"}
+_ANN_VOID = {"br", "hr", "img"}
+_ANN_SKIP = {"script", "iframe", "object", "embed", "noscript", "template", "textarea", "math", "foreignobject", "title", "form", "select", "option", "frame", "frameset", "applet", "meta", "link", "base"}
+_ANN_ATTRS = {"class", "style", "id", "href", "src", "alt", "width", "height", "download", "colspan", "rowspan", "viewbox", "fill", "stroke",
+              "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-dasharray", "stroke-dashoffset", "d", "cx", "cy", "r", "rx", "ry",
+              "x", "y", "x1", "x2", "y1", "y2", "points", "transform", "opacity", "fill-opacity", "stroke-opacity", "fill-rule", "clip-rule",
+              "offset", "stop-color", "stop-opacity", "gradientunits", "gradienttransform", "preserveaspectratio", "fx", "fy"}
+_ANN_BADCSS = ("url(", "expression", "javascript", "@import", "behavior", "binding", "\\", "<", ">")
+
+
+def _ann_decls(body):
+    out = []
+    for d in str(body).split(";"):
+        if ":" not in d:
+            continue
+        p, v = d.split(":", 1)
+        p, v = p.strip().lower(), v.strip()
+        if not re.match(r"^-?[a-z][a-z-]{1,40}$", p) or not v or len(v) > 300:
+            continue
+        low = v.lower()
+        if any(x in low for x in _ANN_BADCSS):
+            continue
+        if p == "position" and low.split()[0] in ("fixed", "sticky"):
+            continue
+        out.append(p + ":" + v)
+    return ";".join(out)
+
+
+def _ann_scope_css(css, depth=0):
+    css = re.sub(r"/\*.*?\*/", "", str(css), flags=re.S)[:8000]
+    out, i, n = [], 0, len(css)
+    while i < n:
+        j = css.find("{", i)
+        if j < 0:
+            break
+        prelude = css[i:j].strip()
+        d, k = 1, j + 1
+        while k < n and d > 0:
+            d += 1 if css[k] == "{" else (-1 if css[k] == "}" else 0)
+            k += 1
+        body = css[j + 1:k - 1]
+        i = k
+        low = prelude.lower()
+        if prelude.startswith("@"):
+            if re.match(r"^@(-webkit-)?keyframes\s+[\w-]{1,40}$", low):
+                fr = []
+                for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", body):
+                    sel = m.group(1).strip().lower()
+                    dc = _ann_decls(m.group(2))
+                    if re.match(r"^(from|to|\d{1,3}(\.\d+)?%)(\s*,\s*(from|to|\d{1,3}(\.\d+)?%))*$", sel) and dc:
+                        fr.append(sel + "{" + dc + "}")
+                if fr:
+                    out.append(prelude + "{" + "".join(fr) + "}")
+            elif low.startswith("@media") and depth == 0 and not re.search(r"[<\\]|url", low):
+                inner = _ann_scope_css(body, 1)
+                if inner:
+                    out.append(prelude + "{" + inner + "}")
+            continue
+        sels = []
+        for sel in prelude.split(","):
+            sel = sel.strip()
+            if not sel or re.search(r"[<\\@]|url\(|expression", sel.lower()):
+                continue
+            sel = re.sub(r"^(html|body|:root)\b", "", sel, flags=re.I).strip()
+            sels.append((".pn-hx " + sel) if sel else ".pn-hx")
+        dc = _ann_decls(body)
+        if sels and dc:
+            out.append(",".join(sels) + "{" + dc + "}")
+    return "".join(out)
+
+
+class _AnnSan(_AnnParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.stack, self.text = [], [], []
+        self.skip, self.in_style, self.sbuf = None, False, []
+
+    def _attrs(self, tag, attrs):
+        res = []
+        for k, v in attrs:
+            k = (k or "").lower()
+            v = (v or "").replace("\x00", "")
+            if k not in _ANN_ATTRS:
+                continue
+            chk = re.sub(r"[\s\x00-\x1f]+", "", v).lower()
+            if "<" in v or "javascript:" in chk or "vbscript:" in chk or "data:" in chk or "expression(" in chk or "@import" in chk:
+                continue
+            if k == "href":
+                if tag != "a" or not re.match(r"^(https?://[^\s<>\"']{3,500}|/(?!/)[^\s<>\"']{0,500}|tel:[+\d\-\s]{3,20}|mailto:[^\s<>\"']{3,100})$", v.strip()):
+                    continue
+                v = v.strip()
+            elif k == "src":
+                if tag != "img" or not re.match(r"^(https://[^\s<>\"']{3,500}|/static/[^\s<>\"']{1,300})$", v.strip()):
+                    continue
+                v = v.strip()
+            elif k == "download":
+                if tag != "a":
+                    continue
+                v = ""
+            elif k == "style":
+                v = _ann_decls(v)
+                if not v:
+                    continue
+            elif k == "class":
+                v = re.sub(r"[^\w\s-]", "", v)[:120]
+            elif k == "id":
+                if not re.match(r"^[A-Za-z][\w-]{0,30}$", v):
+                    continue
+                v = "pnx_" + v
+            elif k in ("fill", "stroke", "stop-color"):
+                if "url(" in v.lower():
+                    m = re.match(r"^\s*url\(\s*#([A-Za-z][\w-]{0,30})\s*\)\s*$", v)
+                    if not m:
+                        continue
+                    v = "url(#pnx_" + m.group(1) + ")"
+                elif not re.match(r"^[\w#%.,() \-]{0,60}$", v):
+                    continue
+            elif k in ("d", "points"):
+                if not re.match(r"^[MmLlHhVvCcSsQqTtAaZz0-9eE\s,.+\-]{0,4000}$", v):
+                    continue
+            elif k in ("width", "height"):
+                if not re.match(r"^[\d.]{1,6}(px|%|em|rem)?$", v.strip()):
+                    continue
+            elif not re.match(r"^[\w\s.,#%()+\-:/]{0,200}$", v):
+                continue
+            res.append(' %s="%s"' % (k, _annhtmlmod.escape(v, quote=True)))
+        if tag == "a" and any(x.startswith(' href="http') for x in res):
+            res.append(' target="_blank" rel="noopener noreferrer"')
+        return "".join(res)
+
+    def _open(self, tag, attrs, selfclose):
+        if self.skip:
+            return
+        if tag in _ANN_SKIP:
+            if not selfclose:
+                self.skip = tag
+            return
+        if tag == "style":
+            if not selfclose:
+                self.in_style, self.sbuf = True, []
+            return
+        if tag not in _ANN_TAGS:
+            return
+        a = self._attrs(tag, attrs)
+        if tag == "img" and ' src="' not in a:
+            return
+        if tag in _ANN_SHAPES:
+            self.out.append("<%s%s/>" % (tag, a))
+        elif tag in _ANN_VOID:
+            self.out.append("<%s%s>" % (tag, a))
+        elif selfclose:
+            self.out.append("<%s%s></%s>" % (tag, a, tag))
+        else:
+            self.out.append("<%s%s>" % (tag, a))
+            self.stack.append(tag)
+
+    def handle_starttag(self, tag, attrs):
+        self._open(tag, attrs, False)
+
+    def handle_startendtag(self, tag, attrs):
+        self._open(tag, attrs, True)
+
+    def handle_endtag(self, tag):
+        if self.skip:
+            if tag == self.skip:
+                self.skip = None
+            return
+        if tag == "style" and self.in_style:
+            self.in_style = False
+            css = _ann_scope_css("".join(self.sbuf))
+            if css:
+                self.out.append("<style>" + css.replace("<", "") + "</style>")
+            return
+        if tag in _ANN_SHAPES or tag in _ANN_VOID or tag not in self.stack:
+            return
+        while self.stack:
+            t = self.stack.pop()
+            self.out.append("</%s>" % t)
+            if t == tag:
+                break
+
+    def handle_data(self, data):
+        if self.skip:
+            return
+        if self.in_style:
+            self.sbuf.append(data)
+            return
+        self.out.append(_annhtmlmod.escape(data, quote=False))
+        self.text.append(data)
+
+    def handle_comment(self, data):
+        pass
+
+    def handle_decl(self, decl):
+        pass
+
+    def unknown_decl(self, data):
+        pass
+
+    def handle_pi(self, data):
+        pass
+
+
+def _ann_run(text):
+    t = str(text or "")
+    if not re.search(r"<\s*[a-zA-Z]", t):
+        return None
+    p = _AnnSan()
+    try:
+        p.feed(t[:20000])
+        p.close()
+    except Exception:
+        return None
+    while p.stack:
+        p.out.append("</%s>" % p.stack.pop())
+    return p
+
+
+def _ann_html(text):
+    p = _ann_run(text)
+    return "".join(p.out)[:30000] if p else ""
+
+
+def _ann_plain(text):
+    p = _ann_run(text)
+    if not p:
+        return ""
+    return re.sub(r"\s+", " ", " ".join(p.text)).strip()[:400]
+# ===== END ANN-HTML-V1 =====
 
 
 if __name__ == "__main__":
