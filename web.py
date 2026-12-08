@@ -18528,11 +18528,13 @@ def get_notif_btn():
 
 
 # APP_UPDATE_V23
+# APP_UPDATE_FIX_V40
 import json as _au_json, zipfile as _au_zip
 
 _AU_KEY = "APP_UPDATE_CFG"
 _AU_DEFAULT = {"enabled": 0, "code": 0, "name": "", "url": "", "notes": "", "force": 0, "min": 0,
-               "every": 12, "publish": "", "size": "", "downloads": 0, "file": ""}
+               "every": 12, "publish": "", "size": "", "downloads": 0, "file": "",
+               "qon": 0, "qcode": 0, "qforce": 0, "qnotes": ""}
 _AU_NAME_RE = re.compile(r"^[0-9A-Za-z._\- ]{1,20}$")
 _AU_URL_RE = re.compile(r"^https?://[^\s<>\"']{4,480}$")
 _AU_PUB_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})")
@@ -18566,6 +18568,10 @@ def _au_load():
     cfg["downloads"] = _au_int(cfg["downloads"], 0, 10 ** 12, 0)
     cfg["enabled"] = 1 if cfg["enabled"] in (1, True, "1") else 0
     cfg["force"] = 1 if cfg["force"] in (1, True, "1") else 0
+    cfg["qcode"] = _au_int(cfg["qcode"], 0, 999999999, 0)
+    cfg["qon"] = 1 if cfg["qon"] in (1, True, "1") else 0
+    cfg["qforce"] = 1 if cfg["qforce"] in (1, True, "1") else 0
+    cfg["qnotes"] = str(cfg["qnotes"] or "")
     for k in ("name", "url", "notes", "publish", "size", "file"):
         cfg[k] = str(cfg[k] or "")
     return cfg
@@ -18580,9 +18586,7 @@ def _au_now():
 
 
 def _au_live(cfg):
-    if not (cfg["enabled"] and cfg["code"] > 0 and cfg["url"]):
-        return False
-    return (not cfg["publish"]) or cfg["publish"] <= _au_now()
+    return bool(cfg["enabled"] and cfg["code"] > 0 and cfg["url"])
 
 
 def _au_dir():
@@ -18621,11 +18625,16 @@ var pf=el('div','height:100%;width:0;background:linear-gradient(90deg,#6366f1,#1
 var go=el('button','width:100%;padding:13px;border:none;border-radius:14px;background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;font:900 15px Cairo,sans-serif;cursor:pointer','تحديث الآن');
 var busy=0;
 function fmt(b){return b>1048576?(b/1048576).toFixed(1)+' MB':Math.round(b/1024)+' KB';}
-function markSkip(){try{localStorage.setItem('mtUpdDone'+C.code,'1');localStorage.setItem('mtUpdSkip'+C.code,String(Date.now()));}catch(e){}document.cookie='mtUpdDone'+C.code+'=1;path=/;max-age=31536000';document.cookie='mtUpdSkip'+C.code+'='+Date.now()+';path=/;max-age=31536000';}
+function markSkip(){try{localStorage.setItem('mtUpdDone'+C.k,'1');localStorage.setItem('mtUpdSkip'+C.k,String(Date.now()));}catch(e){}document.cookie='mtUpdDone'+C.k+'=1;path=/;max-age=31536000';document.cookie='mtUpdSkip'+C.k+'='+Date.now()+';path=/;max-age=31536000';}
 function direct(){go.textContent='جاري فتح التنزيل...';location.href=C.url;}
 function mtDl(){
   if(busy)return;busy=1;markSkip();
-  if(C.ext){var w=null;try{w=window.open(C.url,'_blank');}catch(e){}if(!w){go.textContent='جاري فتح الرابط...';location.href=C.url;}else{go.textContent='تم فتح رابط التنزيل';setTimeout(done,800);}busy=0;return;}
+  if(C.quick){go.style.opacity='.7';go.textContent='جاري التحديث...';
+  var fin=function(){var q=location.search?location.search+'&':'?';location.replace(location.pathname+q+'_r='+Date.now()+location.hash);};
+  try{var ps=[];if(window.caches&&caches.keys)ps.push(caches.keys().then(function(k){return Promise.all(k.map(function(x){return caches.delete(x);}));}));
+  if(navigator.serviceWorker&&navigator.serviceWorker.getRegistrations)ps.push(navigator.serviceWorker.getRegistrations().then(function(r){return Promise.all(r.map(function(x){return x.unregister();}));}));
+  Promise.all(ps).then(fin,fin);setTimeout(fin,2500);}catch(e){fin();}return;}
+  if(C.ext){var w=null;try{w=window.open(C.url,'_blank');}catch(e){}if(!w){go.textContent='جاري فتح الرابط...';location.href=C.url;}else{go.textContent='تم فتح رابط التنزيل';if(!C.force)setTimeout(done,800);}busy=0;return;}
   pg.style.display='block';info.style.display='block';pf.style.width='2%';
   go.style.opacity='.7';go.textContent='جاري التنزيل...';
   if(!window.fetch||!window.ReadableStream||!window.Blob||!window.URL||!window.URL.createObjectURL){direct();return;}
@@ -18649,7 +18658,7 @@ function mtDl(){
     var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='matari-'+C.code+'.apk';a.style.display='none';document.body.appendChild(a);a.click();
     pf.style.width='100%';
     info.style.direction='rtl';info.style.color='#10b981';info.textContent='تم التنزيل. افتح الملف من الإشعارات أو مجلد التنزيلات واضغط تثبيت.';
-    go.textContent='تم';go.style.opacity='1';alt();setTimeout(done,6000);
+    go.textContent='تم';go.style.opacity='1';alt();if(!C.force)setTimeout(done,6000);
   }).catch(function(){direct();});
 }
 go.onclick=function(){
@@ -18659,11 +18668,11 @@ go.onclick=function(){
 bx.appendChild(go);
 var cp=el('button','margin-top:8px;background:none;border:none;color:#818cf8;font:800 12px Cairo,sans-serif;cursor:pointer;padding:6px','نسخ رابط التنزيل');
 cp.onclick=function(){var u=location.origin+C.url,ta=document.createElement('textarea');ta.value=u;ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');cp.textContent='تم النسخ';}catch(e){}document.body.removeChild(ta);};
-bx.appendChild(cp);
+if(!C.quick)bx.appendChild(cp);
 function done(){if(ov.parentNode)ov.parentNode.removeChild(ov);document.documentElement.style.overflow='';}
 if(preview||!C.force){
   var lt=el('button','display:block;width:100%;margin-top:4px;background:none;border:none;color:#8888aa;font:800 13px Cairo,sans-serif;cursor:pointer;padding:8px',preview?'إغلاق المعاينة':'لاحقاً');
-  lt.onclick=function(){if(!preview){try{localStorage.setItem('mtUpdSkip'+C.code,String(Date.now()));}catch(e){}document.cookie='mtUpdSkip'+C.code+'='+Date.now()+';path=/;max-age=31536000';}done();};
+  lt.onclick=function(){if(!preview){try{localStorage.setItem('mtUpdSkip'+C.k,String(Date.now()));}catch(e){}document.cookie='mtUpdSkip'+C.k+'='+Date.now()+';path=/;max-age=31536000';}done();};
   bx.appendChild(lt);
 }
 ov.appendChild(bx);document.body.appendChild(ov);
@@ -18715,23 +18724,33 @@ def _au_after(resp):
         if setck:
             resp.set_cookie("appv", str(n), max_age=31536000, samesite="Lax", httponly=True)
         cfg = _au_load()
-        if not _au_live(cfg) or cfg["code"] <= n:
+        quick = False
+        if _au_live(cfg) and cfg["code"] > n:
+            force = bool(cfg["force"] or n < cfg["min"])
+        elif cfg["qon"] and cfg["qcode"] > 0:
+            quick = True
+            force = bool(cfg["qforce"])
+        else:
             return resp
-        try:
-            if is_admin(current_user()) and request.args.get("au_test") != "1":
-                return resp
-        except Exception:
-            pass
-        force = bool(cfg["force"] or n < cfg["min"])
-        if not force:
-            return resp
+        if force:
+            try:
+                if is_admin(current_user()) and request.args.get("au_test") != "1":
+                    return resp
+            except Exception:
+                pass
         html = resp.get_data(as_text=True)
         a, b, c = html.rpartition("</body>")
         if not b:
             return resp
-        cj = _au_json.dumps(_au_payload2(cfg, force, blind)).replace("<", "\\u003c")
+        if quick:
+            _pl = {"code": cfg["qcode"], "k": "q" + str(cfg["qcode"]), "quick": 1, "name": "", "notes": cfg["qnotes"],
+                   "force": 1 if force else 0, "url": "", "every": cfg["every"], "size": "", "ext": 0}
+        else:
+            _pl = _au_payload2(cfg, force, blind)
+            _pl["k"] = str(cfg["code"])
+        cj = _au_json.dumps(_pl).replace("<", "\\u003c")
         boot = ("<script>(function(){if(window.__mtUpd)return;window.__mtUpd=1;" + _AU_JS + "var C=" + cj + ";"
-                "function chk(){var dn=0;try{dn=localStorage.getItem('mtUpdDone'+C.code);}catch(e){}if(dn||document.cookie.indexOf('mtUpdDone'+C.code+'=')>=0)return;if(!C.force){var t=0;try{t=+localStorage.getItem('mtUpdSkip'+C.code)||0;}catch(e){}if(!t&&document.cookie.indexOf('mtUpdSkip'+C.code+'=')>=0)t=Date.now();if(Date.now()-t<C.every*3600000)return;}"
+                "function chk(){var dn=0;try{dn=localStorage.getItem('mtUpdDone'+C.k);}catch(e){}if((dn||document.cookie.indexOf('mtUpdDone'+C.k+'=')>=0)&&(!C.force||C.quick))return;if(!C.force){var t=0;try{t=+localStorage.getItem('mtUpdSkip'+C.k)||0;}catch(e){}if(!t&&document.cookie.indexOf('mtUpdSkip'+C.k+'=')>=0)t=Date.now();if(Date.now()-t<C.every*3600000)return;}"
                 "mtUpdShow(C,false);}chk();document.addEventListener('visibilitychange',function(){if(!document.hidden)chk();});window.addEventListener('pageshow',chk);window.addEventListener('focus',chk);})();</script>")
         resp.set_data(a + boot + b + c)
     except Exception:
@@ -18913,6 +18932,19 @@ def admin_app_update():
             audit("app_update_remove_file", "")
             flash("تم حذف ملف التطبيق وإيقاف التحديث.", "success")
             return redirect(url_for("admin_app_update"))
+        if request.form.get("mode") == "quick":
+            qn = (request.form.get("notes", "") or "").strip()[:600] or "تحديث سريع فيه تحسينات وإصلاحات."
+            q = dict(cfg)
+            q["qon"] = 1 if request.form.get("enabled") == "on" else 0
+            q["qforce"] = 1 if request.form.get("force") == "on" else 0
+            q["every"] = _au_int(request.form.get("every", "12"), 1, 720, 12)
+            if q["qon"]:
+                q["qcode"] = cfg["qcode"] + 1
+                q["qnotes"] = qn
+            _au_save(q)
+            audit("app_update_quick", "q=" + str(q["qcode"]) + " on=" + str(q["qon"]))
+            flash("تم نشر التحديث السريع." if q["qon"] else "تم إيقاف التحديث السريع.", "success")
+            return redirect(url_for("admin_app_update"))
         code_raw = (request.form.get("code", "") or "").strip()
         code = _au_int(code_raw, 1, 999999999, 0)
         name = (request.form.get("name", "") or "").strip()
@@ -18930,8 +18962,7 @@ def admin_app_update():
         new["every"] = _au_int(request.form.get("every", "12"), 1, 720, 12)
         notes_in = (request.form.get("notes", "") or "").strip()[:600]
         new["notes"] = notes_in
-        pm = _AU_PUB_RE.match(request.form.get("publish_utc", "") or "")
-        new["publish"] = (pm.group(1) + " " + pm.group(2)) if pm else ""
+        new["publish"] = ""
         f = request.files.get("apk")
         link = (request.form.get("url", "") or "").strip()
         if f and f.filename:
@@ -19018,6 +19049,8 @@ def admin_app_update():
         info += pill + 'ملف مرفوع: ' + esc(cfg["size"]) + '</span>'
     elif cfg["url"]:
         info += pill + 'رابط خارجي</span>'
+    if cfg["qon"]:
+        info += pill + 'تحديث سريع #' + str(cfg["qcode"]) + '</span>'
     chk = lambda v: " checked" if v else ""
     body = ('<div class="container" style="max-width:640px"><div class="section-title">تحديث التطبيق</div>'
             '<a href="/admin" class="btn btn-ghost btn-sm" style="margin-bottom:14px">رجوع</a>'
@@ -19026,8 +19059,11 @@ def admin_app_update():
             '<input type="hidden" name="act" value="save"><input type="hidden" name="publish_utc" id="auPub">'
             '<div style="font-size:13px;line-height:1.9;margin-bottom:14px;padding:10px 12px;border-radius:12px;background:rgba(99,102,241,.12);color:var(--muted)">ارفع ملف APK (أو حط رابط) واضغط حفظ، والباقي يتعبّى تلقائياً: رقم الإصدار واسمه يُقرآن من الـ APK نفسه، ونص "شو الجديد" يكون جاهز.</div>'
             '<label style="display:flex;gap:10px;align-items:center;font-weight:800;margin-bottom:14px"><input type="checkbox" name="enabled" style="width:20px;height:20px"' + chk(cfg["enabled"] or not cfg["code"]) + '> تفعيل التحديث</label>'
-            '<div class="field"><label>ملف APK (يرفع للسيرفر)</label><input type="file" name="apk" accept=".apk,application/vnd.android.package-archive"></div>'
-            '<div class="field"><label>أو رابط تنزيل خارجي (تيليجرام، ميديافاير، ...)</label><input type="text" name="url" dir="ltr" placeholder="https://" value="' + esc("" if cfg["file"] else cfg["url"]) + '"></div>'
+            '<div class="field"><label>نوع التحديث</label><div style="display:flex;gap:14px;flex-wrap:wrap;font-weight:800">'
+            '<label style="display:flex;gap:6px;align-items:center"><input type="radio" name="mode" value="full" checked> تطبيق كامل (APK)</label>'
+            '<label style="display:flex;gap:6px;align-items:center"><input type="radio" name="mode" value="quick"> تحديث سريع (بدون تنزيل)</label></div></div>'
+            '<div class="field auFullF"><label>ملف APK (يرفع للسيرفر)</label><input type="file" name="apk" accept=".apk,application/vnd.android.package-archive"></div>'
+            '<div class="field auFullF"><label>أو رابط تنزيل خارجي (تيليجرام، ميديافاير، ...)</label><input type="text" name="url" dir="ltr" placeholder="https://" value="' + esc("" if cfg["file"] else cfg["url"]) + '"></div>'
             '<label style="display:flex;gap:10px;align-items:center;font-weight:800;margin:10px 0"><input type="checkbox" name="force" id="auForce" style="width:20px;height:20px"' + chk(cfg["force"]) + '> تحديث إجباري (ما يقدر يتخطاه)</label>'
             '<details style="margin:12px 0"><summary style="cursor:pointer;font-weight:800;color:var(--primary2)">خيارات إضافية (اختياري)</summary><div style="margin-top:12px">'
             '<div class="field"><label>رقم الإصدار (فاضي = تلقائي)</label><input type="number" name="code" id="auCode" min="1" placeholder="تلقائي (التالي: ' + str((cfg["code"] or 0) + 1) + ')"></div>'
@@ -19035,8 +19071,9 @@ def admin_app_update():
             '<div class="field"><label>شو الجديد (فاضي = نص جاهز)</label><textarea name="notes" id="auNotes" rows="3" maxlength="600" placeholder="' + esc(cfg["notes"] or "تحديث جديد فيه تحسينات وإصلاحات.") + '"></textarea></div>'
             '<div class="field"><label>أقل إصدار مسموح (0 = بدون)</label><input type="number" name="min" min="0" value="' + str(cfg["min"]) + '"></div>'
             '<div class="field"><label>التذكير للتحديث الاختياري: كل كم ساعة</label><input type="number" name="every" min="1" max="720" value="' + str(cfg["every"]) + '"></div>'
-            '<div class="field"><label>جدولة النشر (بتوقيت جوالك)</label><input type="datetime-local" id="auLocal" data-utc="' + esc(cfg["publish"]) + '"></div>'
+            '<input type="hidden" id="auLocal" value="">'
             '</div></details>'
+            '<div id="auUp" style="display:none;margin:10px 0"><div style="height:10px;border-radius:5px;background:rgba(255,255,255,.12);overflow:hidden"><div id="auUpB" style="height:100%;width:0;background:linear-gradient(90deg,#6366f1,#10b981);transition:width .2s"></div></div><div id="auUpT" dir="ltr" style="font-size:12px;margin-top:6px;color:var(--muted)"></div></div>'
             '<button class="btn btn-primary" style="width:100%;margin-top:6px">حفظ</button></form>'
             '<div class="card" style="padding:14px;margin-top:14px"><div style="font-weight:900;margin-bottom:10px">معاينة النافذة</div>'
             '<div style="display:flex;gap:10px;flex-wrap:wrap"><button type="button" class="btn btn-ghost" id="auPv0">معاينة اختياري</button>'
@@ -19055,7 +19092,20 @@ var L=document.getElementById('auLocal');
 function pad(n){return (n<10?'0':'')+n;}
 if(L&&L.getAttribute('data-utc')){var d=new Date(L.getAttribute('data-utc').replace(' ','T')+':00Z');if(!isNaN(d.getTime())){L.value=d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'T'+pad(d.getHours())+':'+pad(d.getMinutes());}}
 document.getElementById('auForm').addEventListener('submit',function(){var v=L.value;var u='';if(v){var x=new Date(v);if(!isNaN(x.getTime()))u=x.toISOString();}document.getElementById('auPub').value=u;});
-function cfg(f){var n=document.getElementById('auName'),t=document.getElementById('auNotes');return {code:+document.getElementById('auCode').value||0,name:n.value||n.placeholder,notes:t.value||t.placeholder,force:f,url:'#',every:12,size:''};}
+function cfg(f){var n=document.getElementById('auName'),t=document.getElementById('auNotes');return {k:'p',code:+document.getElementById('auCode').value||0,name:n.value||n.placeholder,notes:t.value||t.placeholder,force:f,url:'#',every:12,size:''};}
+function mm(){var q=document.querySelector('input[name=mode]:checked').value==='quick';var a=document.querySelectorAll('.auFullF');for(var i=0;i<a.length;i++)a[i].style.display=q?'none':'';}
+var RB=document.querySelectorAll('input[name=mode]');for(var i=0;i<RB.length;i++)RB[i].onchange=mm;mm();
+var F=document.getElementById('auForm');
+F.addEventListener('submit',function(e){var fi=F.querySelector('input[type=file]');
+if(!fi||!fi.files||!fi.files.length||!window.XMLHttpRequest||!window.FormData)return;
+if(document.querySelector('input[name=mode]:checked').value==='quick')return;
+e.preventDefault();var bar=document.getElementById('auUpB'),tx=document.getElementById('auUpT'),btn=F.querySelector('button.btn-primary');
+document.getElementById('auUp').style.display='block';btn.disabled=true;
+var x=new XMLHttpRequest(),t0=Date.now();x.open('POST',location.href);
+x.upload.onprogress=function(ev){if(!ev.lengthComputable)return;var p=Math.floor(ev.loaded*100/ev.total),sec=(Date.now()-t0)/1000||1;bar.style.width=p+'%';tx.textContent=p+'% · '+(ev.loaded/1048576).toFixed(1)+' / '+(ev.total/1048576).toFixed(1)+' MB · '+(ev.loaded/1048576/sec).toFixed(2)+' MB/s'+(p>=100?' · جاري المعالجة...':'');};
+x.onload=function(){location.href='/admin/app-update';};
+x.onerror=function(){tx.textContent='فشل الاتصال، حاول مرة ثانية';btn.disabled=false;};
+x.send(new FormData(F));});
 document.getElementById('auPv0').onclick=function(){mtUpdShow(cfg(0),true);};
 document.getElementById('auPv1').onclick=function(){mtUpdShow(cfg(1),true);};
 })();</script>""")
