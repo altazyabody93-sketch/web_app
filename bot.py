@@ -53,8 +53,8 @@ load_dotenv()
 # الترخيص بواسطه: @TopVeGa
 # العلامة التجارية: VEGA & SOUND 
 # حقوق الطبع والنشر: © 2015 - 2025
-TOKEN = os.getenv("BOT_TOKEN", "9275669648:AAFRe9HdEV4QZPApDHHdAmQTHIpt3xeyUFE").strip()
-OWNER_ID_RAW = os.getenv("OWNER_ID", "7580802072").strip()
+TOKEN = os.getenv("BOT_TOKEN", "9180355905:AAEzSZDWDy9bPT1z0PUC1IJSyDqTFFyNs1s").strip()
+OWNER_ID_RAW = os.getenv("OWNER_ID", "8746098444").strip()
 BOT_NAME = os.getenv("BOT_NAME", "BUSINESS").strip() or "BUSINESS"
 DB = os.getenv("DB_PATH", "nexus_code.db")
 BOT_CHANNEL_URL = os.getenv("BOT_CHANNEL_URL", "https://t.me/RJ_F7").strip()
